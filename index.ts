@@ -1,0 +1,46 @@
+import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import { readHostAgents } from "./src/agents.ts";
+import { resolveConfig } from "./src/config.ts";
+import { createScheduler } from "./src/service.ts";
+import { createState, openKeyedStore } from "./src/state.ts";
+import { createStatusTool } from "./src/tools.ts";
+
+/**
+ * CloudGlide host entry.
+ *
+ * Registration stays cheap: config, state handle, one tool, one service.
+ * The service schedules ticks; it does not fetch anything yet.
+ */
+export default definePluginEntry({
+  id: "cloud-glide",
+  name: "CloudGlide",
+  description:
+    "Browses the news and videos on a schedule and writes what it noticed into the agent's daily memory.",
+  register(api) {
+    try {
+      const config = resolveConfig(api.pluginConfig);
+      const state = createState(Date.now(), () => openKeyedStore(api));
+      const scheduler = createScheduler(config, api.logger, state);
+      const hostAgents = readHostAgents(api);
+
+      api.registerTool(
+        createStatusTool(config, {
+          getState: () => state.get(),
+          persistent: state.persistent,
+          hostAgents,
+        }),
+      );
+
+      api.registerService({
+        apiVersion: 2,
+        id: "cloud-glide.scheduler",
+        reload: { configPrefixes: ["plugins.entries.cloud-glide.config"] },
+        start: scheduler.start,
+        stop: scheduler.stop,
+      });
+    } catch (error) {
+      // A broken plugin must never take the whole Gateway down with it.
+      console.warn("cloud-glide: registration failed; plugin stays dormant", error);
+    }
+  },
+});

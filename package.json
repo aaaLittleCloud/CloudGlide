@@ -1,0 +1,53 @@
+{
+  "name": "openclaw-cloud-glide",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Browses the news and videos on a schedule and writes what it noticed into the agent's daily memory.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aaaLittleCloud/CloudGlide.git"
+  },
+  "homepage": "https://github.com/aaaLittleCloud/CloudGlide#readme",
+  "bugs": {
+    "url": "https://github.com/aaaLittleCloud/CloudGlide/issues"
+  },
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "news",
+    "video",
+    "memory",
+    "schedule"
+  ],
+  "engines": {
+    "node": ">=24.22.1"
+  },
+  "main": "./dist/index.js",
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "README.md",
+    "README-zh.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "node --test --test-isolation=none test/agents.test.mjs test/budget.test.mjs test/config.test.mjs test/filter.test.mjs test/schedule.test.mjs",
+    "verify": "npm run build && npm test"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "openclaw": ">=2026.11.5"
+  },
+  "devDependencies": {
+    "openclaw": "^2026.11.5",
+    "typescript": "^7.0.2"
+  }
+}

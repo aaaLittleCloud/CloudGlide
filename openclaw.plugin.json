@@ -1,0 +1,108 @@
+{
+  "id": "cloud-glide",
+  "name": "CloudGlide",
+  "description": "Browses the news and videos on a schedule and writes what it noticed into the agent's daily memory.",
+  "categories": ["other"],
+  "contracts": {
+    "tools": ["cloud_glide_status"]
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "agentId": {
+        "type": "string",
+        "default": "main",
+        "description": "Agent that owns the memory writing. Becomes agent:<agentId>:subagent:cloud-glide."
+      },
+      "accountId": {
+        "type": "string",
+        "default": "",
+        "description": "Reserved for future use."
+      },
+      "runMaxMs": {
+        "type": "integer",
+        "minimum": 30000,
+        "maximum": 600000,
+        "default": 120000,
+        "description": "Hard time budget for one run, in milliseconds. The run is aborted when it is exceeded."
+      },
+      "video": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": true },
+          "times": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+            "default": ["03:00", "15:00"]
+          },
+          "chainLength": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5 },
+          "candidates": { "type": "integer", "minimum": 5, "maximum": 100, "default": 40 }
+        }
+      },
+      "news": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": true },
+          "times": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+            "default": ["08:00"]
+          },
+          "perSite": { "type": "integer", "minimum": 5, "maximum": 100, "default": 40 }
+        }
+      },
+      "tags": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Preference keywords used to rank video candidates by title."
+      },
+      "seedBvids": {
+        "type": "array",
+        "items": { "type": "string", "pattern": "^BV[0-9A-Za-z]{10}$" },
+        "default": [],
+        "description": "Starting videos. Empty means reuse one of the previous run's picks."
+      }
+    }
+  },
+  "uiHints": {
+    "agentId": { "label": "刷手机的 agent", "placeholder": "main" },
+    "accountId": { "label": "账号（预留）", "placeholder": "留空" },
+    "runMaxMs": { "label": "单次运行上限（毫秒）", "placeholder": "120000" },
+    "video.enabled": { "label": "启用视频" },
+    "video.times": { "label": "视频时间", "placeholder": "03:00, 15:00" },
+    "video.chainLength": { "label": "每次看几个视频" },
+    "video.candidates": { "label": "候选数量" },
+    "news.enabled": { "label": "启用新闻" },
+    "news.times": { "label": "新闻时间", "placeholder": "08:00" },
+    "news.perSite": { "label": "每站标题数" },
+    "tags": { "label": "喜好标签", "placeholder": "AI 工具, 独立开发" },
+    "seedBvids": { "label": "种子视频", "placeholder": "BV1xx411c7mD" }
+  },
+  "configGroups": [
+    {
+      "id": "pace",
+      "title": "节奏",
+      "order": 1,
+      "properties": ["video", "news", "runMaxMs"]
+    },
+    {
+      "id": "bind",
+      "title": "绑定",
+      "order": 2,
+      "properties": ["agentId", "accountId"]
+    },
+    {
+      "id": "taste",
+      "title": "内容偏好",
+      "order": 3,
+      "properties": ["tags", "seedBvids"]
+    }
+  ]
+}

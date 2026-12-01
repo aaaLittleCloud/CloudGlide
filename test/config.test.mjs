@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { DEFAULTS, minutesOfDay, normalizeTimes, resolveConfig, sessionKeyFor } from "../src/config.ts";
+
+test("resolveConfig returns defaults for empty input", () => {
+  assert.deepEqual(resolveConfig(undefined), DEFAULTS);
+  assert.deepEqual(resolveConfig({}), DEFAULTS);
+});
+
+test("resolveConfig keeps valid overrides", () => {
+  const config = resolveConfig({
+    agentId: "  work  ",
+    accountId: "ops",
+    video: { enabled: false, times: ["15:00"], chainLength: 3, candidates: 20 },
+    news: { perSite: 10 },
+    tags: ["AI", " AI ", ""],
+    seedBvids: ["BV1xx411c7mD", "not-a-bv"],
+  });
+
+  assert.equal(config.agentId, "work");
+  assert.equal(config.accountId, "ops");
+  assert.equal(config.video.enabled, false);
+  assert.deepEqual(config.video.times, ["15:00"]);
+  assert.equal(config.video.chainLength, 3);
+  assert.equal(config.news.perSite, 10);
+  assert.deepEqual(config.tags, ["AI"]);
+  assert.deepEqual(config.seedBvids, ["BV1xx411c7mD"]);
+});
+
+test("normalizeTimes drops invalid values, sorts and de-duplicates", () => {
+  assert.deepEqual(normalizeTimes(["15:00", "03:00", "15:00", "25:00", "abc"], []), ["03:00", "15:00"]);
+  assert.deepEqual(normalizeTimes([], ["08:00"]), ["08:00"]);
+  assert.deepEqual(normalizeTimes("03:00", ["08:00"]), ["08:00"]);
+});
+
+test("resolveConfig clamps numeric fields into range", () => {
+  const low = resolveConfig({ video: { chainLength: 0, candidates: 1 }, news: { perSite: 9999 }, runMaxMs: 1 });
+  assert.equal(low.video.chainLength, 1);
+  assert.equal(low.video.candidates, 5);
+  assert.equal(low.news.perSite, 100);
+  assert.equal(low.runMaxMs, 30_000);
+
+  const high = resolveConfig({ runMaxMs: 9_999_999 });
+  assert.equal(high.runMaxMs, 600_000);
+});
+
+test("resolveConfig ignores wrong types instead of throwing", () => {
+  const config = resolveConfig({ agentId: 42, tags: "AI", video: null });
+  assert.equal(config.agentId, DEFAULTS.agentId);
+  assert.deepEqual(config.tags, []);
+  assert.deepEqual(config.video.times, DEFAULTS.video.times);
+});
+
+test("sessionKeyFor binds the configured agent", () => {
+  assert.equal(sessionKeyFor({ agentId: "main" }), "agent:main:subagent:cloud-glide");
+  assert.equal(sessionKeyFor({ agentId: "work" }), "agent:work:subagent:cloud-glide");
+  assert.equal(sessionKeyFor({ agentId: "" }), "agent:main:subagent:cloud-glide");
+});
+
+test("sessionKeyFor rejects invalid agent ids", () => {
+  assert.throws(() => sessionKeyFor({ agentId: "has space" }), /invalid agentId/);
+  assert.throws(() => sessionKeyFor({ agentId: "Bad/Id" }), /invalid agentId/);
+  assert.throws(() => sessionKeyFor({ agentId: "-lead" }), /invalid agentId/);
+});
+
+test("minutesOfDay converts HH:MM to minutes", () => {
+  assert.equal(minutesOfDay("00:00"), 0);
+  assert.equal(minutesOfDay("08:10"), 490);
+  assert.equal(minutesOfDay("23:59"), 1439);
+});
