@@ -5,8 +5,7 @@
 一个 [OpenClaw](https://docs.openclaw.ai) 插件：在固定时刻唤醒**任意一个 agent**，
 让它像人一样刷视频、看新闻，把见闻写进**它自己工作区的本地记忆**。
 
-它不依赖任何聊天渠道，也不向任何人发消息——QQ Bot 用户只会多得一个好处：
-刷手机时带着你在 qqbot 里给那个 agent 配好的人格（见下文）。
+它不依赖任何聊天渠道，也不向任何人发消息。
 
 > **状态：早期。** 设置、文本筛选、调度器、预算、agent 绑定已实现并有单元测试（44 个）。
 > 抓取与写记忆尚未接入：定时触发时只记录一次、排好下一次。
@@ -27,21 +26,28 @@
 - 单次运行有硬上限（默认 120 秒），并且不会重入：上一轮没跑完就跳过。
 - 到点没跑（关机等）时，2 小时内会在启动后补跑一次。
 
-## 2. 与 QQ Bot 的关系
-
-CloudGlide **不依赖 qqbot**，也不向 QQ 发消息。它只是定时唤醒 agent、改本地记忆。
-
-所谓“适配 qqbot”，是指：如果你的 qqbot 配置里给某个 agent 设了人格（一个主 agent
-下面多个小 agent 各自有人设），把这个 agent 的 id 填进 `agentId`，那么**刷手机和写记忆
-的回合就挂在这个 agent 名下，它自己的人设自然生效**——插件不读取、也不复制任何人设。
-
-QQ Bot 渠道本身的安装配置请见官方文档：[QQ Bot · OpenClaw](https://docs.openclaw.ai/channels/qqbot)。
-
 ---
 
-## 3. 安装
+## 2. 安装
 
 要求 Node.js ≥ 24.22.1，OpenClaw ≥ 2026.11.5。
+
+### 2.1 普通用户（已发布包）
+
+```bash
+openclaw plugins install npm:openclaw-cloud-glide --accept-capabilities
+openclaw plugins enable cloud-glide
+openclaw plugins inspect cloud-glide --runtime --json   # loaded 即成功
+openclaw skills list                                    # 应看到 cloud-glide（ready）
+```
+
+注意两点：
+
+- 前缀 `npm:` 不能省——OpenClaw 默认从 ClawHub 找包，指定 `npm:` 才去 npm registry。
+- 不要用 `npm install openclaw-cloud-glide` 直接装：那样只是把它当普通依赖塞进当前目录，
+  不会关联已安装的 OpenClaw，还会把 OpenClaw 本体再拉一份。
+
+### 2.2 从源码构建（开发者）
 
 > ⚠️ 必须安装**打包产物**。用 `plugins install --link .` 或 `plugins.load.paths` 会在
 > Gateway sidecar 启动阶段报 `Plugin entry is outside its captured source package`，
@@ -54,10 +60,10 @@ npm run build
 
 # 2. 打包
 npm pack
-# → openclaw-cloud-glide-0.1.0.tgz
+# → openclaw-cloud-glide-0.1.1.tgz
 
 # 3. 安装
-openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.0.tgz --force --accept-capabilities
+openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.1.tgz --force --accept-capabilities
 
 # 4. 启用
 openclaw plugins enable cloud-glide
@@ -77,12 +83,12 @@ openclaw plugins uninstall cloud-glide --force
 
 ---
 
-## 4. 配置
+## 3. 配置
 
 打开 **设置 → 插件 → CloudGlide**，或在 `openclaw.json` 里写
 `plugins.entries.cloud-glide.config`。所有字段都会按 schema 校验，填错会被拒绝。
 
-### 4.1 节奏（`video` / `news` / `runMaxMs`）
+### 3.1 节奏（`video` / `news` / `runMaxMs`）
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
@@ -97,7 +103,7 @@ openclaw plugins uninstall cloud-glide --force
 
 写入窗口固定在 **09:00–13:00** 和 **16:00–22:00** 内随机，不在配置里。
 
-### 4.2 绑定（`agentId` / `accountId`）
+### 3.2 绑定（`agentId` / `accountId`）
 
 ```json5
 {
@@ -106,22 +112,21 @@ openclaw plugins uninstall cloud-glide --force
 }
 ```
 
-**`agentId` 决定"哪个 agent 刷手机"**：采集与写记忆都挂在这个 agent 名下，记忆落在
-**那个 agent 的工作区**，写记忆时带上**它自己的人设**。
+`agentId` 决定**哪个 agent 刷手机**：采集与写记忆都挂在这个 agent 名下，记忆落在
+**那个 agent 的工作区**，写记忆的回合带上**它自己的人设**。想用哪个就填哪个 id。
 
-QQ Bot 的配置通常是"一个主 agent 下面有很多小 agent"——小 agent 就是宿主 agent
-名单里的各个条目。想用哪个就填哪个 id；`cloud_glide_status` 会直接列出宿主可用
-agent 名单，并检查你填的 id 是否存在：
+`cloud_glide_status` 会直接列出**宿主可用 agent 名单**，并检查你填的 id 是否存在：
 
 ```
 绑定 agent：main
-宿主可用 agent：main、qqbot、news
-⚠️ 宿主配置中不存在 agent "foo"，可用：main、qqbot、news
+宿主可用 agent：main、news、work
+会话键：agent:main:subagent:cloud-glide
+⚠️ 宿主配置中不存在 agent "foo"，可用：main、news、work
 ```
 
 填了不存在的 id 不会崩，只出 ⚠️；把 `agentId` 改成名单里的值即可。
 
-### 4.3 内容偏好（`tags` / `seedBvids`）
+### 3.3 内容偏好（`tags` / `seedBvids`）
 
 ```json5
 {
@@ -132,12 +137,13 @@ agent 名单，并检查你填的 id 是否存在：
 
 ---
 
-## 5. 验证与排查
+## 4. 验证与排查
 
 ```bash
 npm test                 # 44 个单元测试
 npm run build            # 类型检查 + 产出 dist/
 openclaw plugins doctor  # 插件发现、加载、兼容性
+openclaw skills list     # 应看到 cloud-glide（ready）——给 agent 的使用说明
 ```
 
 | 现象 | 原因 | 处理 |
@@ -152,7 +158,7 @@ openclaw plugins doctor  # 插件发现、加载、兼容性
 
 ```
 绑定 agent：main
-宿主可用 agent：main、qqbot、news
+宿主可用 agent：main、news、work
 会话键：agent:main:subagent:cloud-glide
 持久化：宿主 keyed store
 单次上限：120 秒（超时即中止）
@@ -166,7 +172,7 @@ openclaw plugins doctor  # 插件发现、加载、兼容性
 
 ---
 
-## 6. 已知限制
+## 5. 已知限制
 
 - **抓取与写记忆未实现**：定时 tick 只记录、重排；不会访问网络、不会写文件、不会调模型。
 - `accountId`（顶层）目前只存储不使用。
@@ -174,7 +180,7 @@ openclaw plugins doctor  # 插件发现、加载、兼容性
 
 ---
 
-## 7. 许可与引用
+## 6. 许可与引用
 
 MIT，见 [LICENSE](LICENSE)。
 

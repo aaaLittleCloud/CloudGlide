@@ -6,8 +6,7 @@ An [OpenClaw](https://docs.openclaw.ai) plugin that wakes **any agent** at set t
 through videos and the news, and have that agent write what it noticed into **its own workspace's
 local memory**.
 
-It does not depend on any chat channel and never sends messages. QQ Bot users get one extra
-benefit: the browsing runs with the persona you configured for that agent (see below).
+It depends on no chat channel and sends no messages.
 
 > **Status: early.** Settings, text filters, the scheduler, the run budget and agent binding are
 > implemented and unit-tested (44 tests). Collection and memory writing are not wired up yet: a
@@ -29,24 +28,30 @@ benefit: the browsing runs with the persona you configured for that agent (see b
 - Every run has a hard budget (120 s by default) and never runs twice at once.
 - A tick missed while the host was down is caught up once, within two hours.
 
-## 2. Relationship with QQ Bot
-
-CloudGlide does **not** depend on qqbot and does **not** send QQ messages. It only wakes an agent
-and updates that agent's local memory.
-
-"Adapting to qqbot" simply means: if your qqbot setup assigns personas to agents (one main agent
-with several small agents under it), set `agentId` to the one you want — the browsing and
-memory-writing turns run under that agent, so **its configured persona applies naturally**. The
-plugin never reads or copies anyone's persona.
-
-For the QQ Bot channel itself, see the official docs:
-[QQ Bot · OpenClaw](https://docs.openclaw.ai/channels/qqbot).
-
 ---
 
-## 3. Install
+## 2. Install
 
 Requires Node.js ≥ 24.22.1 and OpenClaw ≥ 2026.11.5.
+
+### 2.1 Users (published package)
+
+```bash
+openclaw plugins install npm:openclaw-cloud-glide --accept-capabilities
+openclaw plugins enable cloud-glide
+openclaw plugins inspect cloud-glide --runtime --json   # loaded means success
+openclaw skills list                                    # should show cloud-glide (ready)
+```
+
+Two things to note:
+
+- The `npm:` prefix is required — OpenClaw searches ClawHub by default, and only `npm:` selects
+  the npm registry.
+- Do **not** `npm install openclaw-cloud-glide` directly: that drops it into the current directory
+  as a plain dependency, does not link it to your OpenClaw install, and pulls a second copy of
+  OpenClaw itself.
+
+### 2.2 Developers (from source)
 
 > ⚠️ Install the **packed artifact**. `plugins install --link .` and `plugins.load.paths` make the
 > Gateway fail at sidecar startup with `Plugin entry is outside its captured source package`.
@@ -54,9 +59,9 @@ Requires Node.js ≥ 24.22.1 and OpenClaw ≥ 2026.11.5.
 ```bash
 npm install
 npm run build                  # TypeScript → dist/
-npm pack                       # → openclaw-cloud-glide-0.1.0.tgz
+npm pack                       # → openclaw-cloud-glide-0.1.1.tgz
 
-openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.0.tgz --force --accept-capabilities
+openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.1.tgz --force --accept-capabilities
 openclaw plugins enable cloud-glide
 openclaw plugins inspect cloud-glide --runtime --json
 ```
@@ -72,12 +77,12 @@ openclaw plugins uninstall cloud-glide --force
 
 ---
 
-## 4. Settings
+## 3. Settings
 
 Open **Settings → Plugins → CloudGlide**, or edit `plugins.entries.cloud-glide.config` directly.
 Every field is schema-validated; invalid values are rejected.
 
-### 4.1 Pace (`video` / `news` / `runMaxMs`)
+### 3.1 Pace (`video` / `news` / `runMaxMs`)
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -92,7 +97,7 @@ Every field is schema-validated; invalid values are rejected.
 
 Write windows are fixed at a random minute inside **09:00–13:00** and **16:00–22:00**.
 
-### 4.2 Binding (`agentId` / `accountId`)
+### 3.2 Binding (`agentId` / `accountId`)
 
 ```json5
 {
@@ -101,23 +106,22 @@ Write windows are fixed at a random minute inside **09:00–13:00** and **16:00�
 }
 ```
 
-**`agentId` decides which agent browses.** Collection and memory writing both run under that
+`agentId` decides **which agent browses**: collection and memory writing both run under that
 agent, the memory lands in *that agent's* workspace, and the writing turn carries **that agent's
-own persona**.
+own persona**. Set it to whichever id should browse.
 
-A QQ Bot setup is typically one main agent with several small agents under it — the small agents
-are entries in the host agent roster. `cloud_glide_status` lists the available agents and checks
-the configured id:
+`cloud_glide_status` lists the host's available agents and checks the configured id:
 
 ```
 agent: main
-available agents: main, qqbot, news
-⚠️ agent "foo" is not in the host roster; available: main, qqbot, news
+available agents: main, news, work
+session key: agent:main:subagent:cloud-glide
+⚠️ agent "foo" is not in the host roster; available: main, news, work
 ```
 
 A missing id does not crash anything; it only adds a ⚠️ line — set `agentId` to a listed id.
 
-### 4.3 Taste (`tags` / `seedBvids`)
+### 3.3 Taste (`tags` / `seedBvids`)
 
 ```json5
 {
@@ -128,12 +132,13 @@ A missing id does not crash anything; it only adds a ⚠️ line — set `agentI
 
 ---
 
-## 5. Verification and troubleshooting
+## 4. Verification and troubleshooting
 
 ```bash
 npm test                 # 44 unit tests
 npm run build            # type-check + emit dist/
 openclaw plugins doctor  # discovery, loading, compatibility
+openclaw skills list     # should show cloud-glide (ready) — the agent-facing usage notes
 ```
 
 | Symptom | Cause | Fix |
@@ -149,7 +154,7 @@ openclaw plugins doctor  # discovery, loading, compatibility
 
 ---
 
-## 6. Known limits
+## 5. Known limits
 
 - Collection and memory writing are **not implemented**; ticks only record and reschedule.
 - The top-level `accountId` is stored but unused.
@@ -157,7 +162,7 @@ openclaw plugins doctor  # discovery, loading, compatibility
 
 ---
 
-## 7. License and citation
+## 6. License and citation
 
 MIT — see [LICENSE](LICENSE).
 
