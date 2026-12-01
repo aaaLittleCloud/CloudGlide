@@ -1,6 +1,6 @@
 {
   "name": "openclaw-cloud-glide",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Browses the news and videos on a schedule and writes what it noticed into the agent's daily memory.",
   "license": "MIT",
@@ -31,6 +31,7 @@
   },
   "files": [
     "dist",
+    "skills",
     "openclaw.plugin.json",
     "README.md",
     "README-zh.md",

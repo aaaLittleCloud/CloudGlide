@@ -6,6 +6,7 @@
   "contracts": {
     "tools": ["cloud_glide_status"]
   },
+  "skills": ["./skills"],
   "activation": {
     "onStartup": true
   },
