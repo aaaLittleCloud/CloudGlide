@@ -2,7 +2,7 @@
   "name": "openclaw-cloud-glide",
   "version": "0.1.1",
   "type": "module",
-  "description": "Browses the news and videos on a schedule and writes what it noticed into the agent's daily memory.",
+  "description": "An OpenClaw plugin that periodically wakes any agent to browse news and videos and have it write what it saw into its own workspace's daily memory.",
   "license": "MIT",
   "repository": {
     "type": "git",
