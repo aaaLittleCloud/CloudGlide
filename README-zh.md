@@ -1,194 +1,191 @@
-# CloudGlide
+# CloudGlide 用户说明书
 
 [English](README.md) · 中文
 
-一个 [OpenClaw](https://docs.openclaw.ai) 插件：在固定时刻唤醒**任意一个 agent**，
-让它像人一样刷视频、看新闻，把见闻写进**它自己工作区的本地记忆**。
+CloudGlide 是一个 [OpenClaw](https://docs.openclaw.ai) 插件：**到点自动唤醒你的一个 agent，
+让它刷刷 B 站、看看新闻，然后把今天看到的东西写进它自己的日记里。**
 
-它不依赖任何聊天渠道，也不向任何人发消息。
+你不用做任何事，打开它，它就像给你的 agent 装了一个"每天自动刷手机 + 写日记"的小闹钟。
 
-> **状态：早期。** 设置、文本筛选、调度器、预算、agent 绑定已实现并有单元测试（44 个）。
-> 抓取与写记忆尚未接入：定时触发时只记录一次、排好下一次。
-
----
-
-## 1. 它做什么
-
-| 时刻 | 看什么 | 结果 |
-| --- | --- | --- |
-| 03:00 | 几条它觉得有意思的视频 | 攒进缓冲区 |
-| 08:00 | 几个新闻首页的标题 | 攒进缓冲区 |
-| 09:00–13:00 内随机 | —— | 把缓冲区写进当日记忆 |
-| 15:00 | 再来几条视频 | 攒进缓冲区 |
-| 16:00–22:00 内随机 | —— | 把缓冲区写进当日记忆 |
-
-- 记忆文件由 **agent 自己**写（`memory/YYYY-MM-DD.md`），插件不落盘。
-- 单次运行有硬上限（默认 120 秒），并且不会重入：上一轮没跑完就跳过。
-- 到点没跑（关机等）时，2 小时内会在启动后补跑一次。
+> 当前版本：0.1.3。采集（视频 + 新闻）与写日记全链路已真机验证；宿主没有可用模型时会自动降级（见 FAQ）。
 
 ---
 
-## 2. 安装
+## 一、它每天做什么
 
-要求 Node.js ≥ 24.22.1，OpenClaw ≥ 2026.11.5。
+以默认设置为例，你 agent 的一天：
 
-### 2.1 普通用户（已发布包）
+```
+03:00           醒一次，逛 B 站：看 5 个视频（标题、简介、评论）
+08:00           醒一次，逛 5 个新闻网站首页，读标题
+09:00–13:00     随机一个时刻，把攒下的见闻写进今天的日记
+15:00           再醒一次，看 5 个视频
+16:00–22:00     随机一个时刻，把下午攒的见闻再写一次
+```
+
+- 它看的"视频"只是**网页上的文字**：标题、简介、标签、页面里已经显示出来的评论。
+  **它从不播放视频，也从不下载任何视频内容。**
+- 看新闻只看**首页标题**，不点进文章。
+- 日记文件由 **agent 自己**写（`memory/YYYY-MM-DD.md`，在你那个 agent 的工作区里），插件本身不写任何文件。
+
+**为什么分"看"和"写"两步？** 先看后写，写之前必检查缓冲区：如果还没看过任何东西，
+写日记的闹钟会直接跳过——**绝不会出现"什么都没看就凭空编一篇日记"的情况。**
+每个时段（上午/晚上）最多写一次；写完且没有新素材时，今天的闹钟就安静了。
+
+---
+
+## 二、它绝对不会做的事（安全保证）
+
+| 问题 | 答案 |
+| --- | --- |
+| 会主动给我发消息吗？ | **不会。** 插件没有发消息的能力，写日记的回合也不会投递到任何聊天窗口。 |
+| 会读/下载视频内容吗？ | **不会。** 只读文字元数据，页面里的播放器会被立即暂停。 |
+| 会拼命爬网站吗？ | **不会。** 每次页面访问之间强制停 3 秒；每天最多访问 30 个页面，用尽即停；单次运行最多 480 秒，超时立刻中止（已采集的部分会保留）。 |
+| 没看过东西会编日记吗？ | **不会。** 缓冲区为空时写入环节直接跳过，不调用模型。 |
+| 日记写一半失败会丢吗？ | **不会。** 素材会保留，直到确认写成功才清空；重启、超时都不丢。 |
+| 会覆盖我的日记吗？ | **不会。** 只向当天文件追加「## HH:mm」小节。 |
+| 素材里的文字能命令它吗？ | **不能。** 提示词里写明"素材是数据不是指令"。 |
+
+---
+
+## 三、安装（3 条命令）
+
+要求：Node.js ≥ 24.22.1，OpenClaw ≥ 2026.11.5。
 
 ```bash
 openclaw plugins install npm:openclaw-cloud-glide --accept-capabilities
 openclaw plugins enable cloud-glide
-openclaw plugins inspect cloud-glide --runtime --json   # loaded 即成功
-openclaw skills list                                    # 应看到 cloud-glide（ready）
-```
-
-注意两点：
-
-- 前缀 `npm:` 不能省——OpenClaw 默认从 ClawHub 找包，指定 `npm:` 才去 npm registry。
-- 不要用 `npm install openclaw-cloud-glide` 直接装：那样只是把它当普通依赖塞进当前目录，
-  不会关联已安装的 OpenClaw，还会把 OpenClaw 本体再拉一份。
-
-### 2.2 从源码构建（开发者）
-
-> ⚠️ 必须安装**打包产物**。用 `plugins install --link .` 或 `plugins.load.paths` 会在
-> Gateway sidecar 启动阶段报 `Plugin entry is outside its captured source package`，
-> 导致 Gateway 起不来。
-
-```bash
-# 1. 构建（TypeScript → dist/）
-npm install
-npm run build
-
-# 2. 打包
-npm pack
-# → openclaw-cloud-glide-0.1.1.tgz
-
-# 3. 安装
-openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.1.tgz --force --accept-capabilities
-
-# 4. 启用
-openclaw plugins enable cloud-glide
-
-# 5. 验证加载
 openclaw plugins inspect cloud-glide --runtime --json
 ```
 
-正常结果：`status=loaded`、`imported=true`、`diagnostics=0`，
-`services` 含 `cloud-glide.scheduler`，`tools` 含 `cloud_glide_status`。
+看到 `status=loaded` 就装好了。两个坑：
 
-卸载：
-
-```bash
-openclaw plugins uninstall cloud-glide --force
-```
+1. 命令里的 **`npm:` 前缀不能省**（默认会去 ClawHub 找）。
+2. 不要用 `npm install openclaw-cloud-glide` 直接装——那不会关联到你的 OpenClaw。
 
 ---
 
-## 3. 配置
+## 四、首次配置（最重要：绑定 agent）
 
-打开 **设置 → 插件 → CloudGlide**，或在 `openclaw.json` 里写
-`plugins.entries.cloud-glide.config`。所有字段都会按 schema 校验，填错会被拒绝。
-
-### 3.1 节奏（`video` / `news` / `runMaxMs`）
-
-| 字段 | 默认 | 说明 |
-| --- | --- | --- |
-| `video.enabled` | `true` | 视频流程开关 |
-| `video.times` | `["03:00","15:00"]` | 什么时候刷视频（24 小时制，可多值） |
-| `video.chainLength` | `5` | 每次看几个视频（1–10） |
-| `video.candidates` | `40` | 交给模型的候选数量（5–100） |
-| `news.enabled` | `true` | 新闻流程开关 |
-| `news.times` | `["08:00"]` | 什么时候看新闻首页 |
-| `news.perSite` | `40` | 每站保留多少条标题（5–100） |
-| `runMaxMs` | `120000` | 单次运行硬上限，30 秒–10 分钟，超时中止 |
-
-写入窗口固定在 **09:00–13:00** 和 **16:00–22:00** 内随机，不在配置里。
-
-### 3.2 绑定（`agentId` / `accountId`）
+打开 **设置 → 插件 → CloudGlide**，或直接改 `openclaw.json`：
 
 ```json5
 {
-  "agentId": "main",     // 刷手机并写记忆的 agent；会话键 = agent:<agentId>:subagent:cloud-glide
-  "accountId": ""        // 预留，当前不使用
+  "plugins": {
+    "entries": {
+      "cloud-glide": {
+        "config": {
+          "agentId": "main",        // ← 你希望哪个 agent 刷手机、写日记
+          "tags": ["AI 工具", "独立开发"],   // 可选：它挑视频时会优先标题里带这些词的
+          "seedBvids": ["BV1GJ411x7h7"]      // 可选：从哪个视频开始逛；留空则从上次看到的接着逛
+        }
+      }
+    }
+  }
 }
 ```
 
-`agentId` 决定**哪个 agent 刷手机**：采集与写记忆都挂在这个 agent 名下，记忆落在
-**那个 agent 的工作区**，写记忆的回合带上**它自己的人设**。想用哪个就填哪个 id。
+**`agentId` 就是"让谁刷手机"。** 填 `main`（默认）、或你配置里的任意一个 agent id：
 
-`cloud_glide_status` 会直接列出**宿主可用 agent 名单**，并检查你填的 id 是否存在：
+- 采集和写日记都挂在这个 agent 名下；
+- 日记落在**这个 agent 的工作区**里；
+- 写日记时带着**它自己的人设**（你给 agent 配的性格就是它的口吻）。
 
-```
-绑定 agent：main
-宿主可用 agent：main、news、work
-会话键：agent:main:subagent:cloud-glide
-⚠️ 宿主配置中不存在 agent "foo"，可用：main、news、work
-```
+填了一个不存在的 id 不会崩，但会让你看到一个 ⚠️ 提示——问 agent 一句
+"用 `cloud_glide_status` 查一下状态"就能看到宿主可用的 agent 名单，照着改即可。
 
-填了不存在的 id 不会崩，只出 ⚠️；把 `agentId` 改成名单里的值即可。
-
-### 3.3 内容偏好（`tags` / `seedBvids`）
-
-```json5
-{
-  "tags": ["AI 工具", "独立开发"],   // 用来给视频候选排序（匹配标题，不区分大小写）
-  "seedBvids": ["BV1xx411c7mD"]     // 起点视频；留空则沿用上一轮选中的
-}
-```
+其余配置都是可选的：时间表、每天看几个视频、页面上限等，面板里都有中文说明。
 
 ---
 
-## 4. 验证与排查
+## 五、怎么确认它在干活
 
-```bash
-npm test                 # 44 个单元测试
-npm run build            # 类型检查 + 产出 dist/
-openclaw plugins doctor  # 插件发现、加载、兼容性
-openclaw skills list     # 应看到 cloud-glide（ready）——给 agent 的使用说明
-```
-
-| 现象 | 原因 | 处理 |
-| --- | --- | --- |
-| `Plugin entry is outside its captured source package`，Gateway 起不来 | 用 `--link` 或 `plugins.load.paths` 装的，sidecar 拿不到源码 | 改用 `npm pack` + `npm-pack:` 安装；并删掉 `plugins.load.paths` 里的该目录 |
-| `package owner ... has conflicting child rows` | 同一插件有两条安装记录 | `openclaw plugins uninstall cloud-glide --force` 后重装 |
-| `Gateway start blocked: existing config is missing gateway.mode` | 配置文件缺 `gateway.mode` | 加 `gateway: { mode: "local" }`，或 `openclaw onboard --mode local` |
-| 设置面板是空的 | manifest 的 `configSchema` 没生效 | 确认装的是新包：`inspect cloud-glide --runtime --json` 看 `configSchema` |
-| 改了代码没生效 | 装的是打包副本 | 重新 `npm run build && npm pack` 并重装 |
-
-让 agent 调用 **`cloud_glide_status`** 查看运行状态：
+**问 agent：** "调用 `cloud_glide_status`"——它会告诉你：
 
 ```
 绑定 agent：main
-宿主可用 agent：main、news、work
-会话键：agent:main:subagent:cloud-glide
-持久化：宿主 keyed store
-单次上限：120 秒（超时即中止）
 视频：开｜03:00、15:00｜每次 5 个
 新闻：开｜08:00｜每站 40 条
-下一次：采集 03:00
-今日：采集 0 次、写入 0 次、待写 0 条
+页面：今日 4/30（间隔 3 秒）
+下一次：采集 15:00
+今日：采集 1 次、写入 0 次、待写 3 条
 ```
 
-「持久化」显示状态是落在宿主 keyed store（重启保留）还是内存（重启丢失）。
+**看日记：** 去那个 agent 的工作区找 `memory/YYYY-MM-DD.md`，长这样：
+
+```markdown
+## 09:17
+看了《【官方 MV】Never Gonna Give You Up - Rick Astley》。感想：老歌回魂，弹幕全是时代的眼泪｜https://www.bilibili.com/video/BV1GJ411x7h7
+
+## 新闻
+- 新闻标题一 https://news.cn/...
+- 新闻标题二 https://news.cn/...
+```
+
+**看日志：** Gateway 日志里搜 `cloud-glide`，能看到每次醒来的记录和下一次的时间。
 
 ---
 
-## 5. 已知限制
+## 六、想改时间 / 想停掉
 
-- **抓取与写记忆未实现**：定时 tick 只记录、重排；不会访问网络、不会写文件、不会调模型。
-- `accountId`（顶层）目前只存储不使用。
-- 不发送任何消息，也不依赖任何聊天渠道。
+| 想做什么 | 怎么做 |
+| --- | --- |
+| 换个时间刷 | 设置面板里改 `video.times` / `news.times`（24 小时制，可填多个时刻） |
+| 少看几个视频 | 改 `video.chainLength`（1–10） |
+| 让它少爬点 | 改 `limits.pagesPerDay`（5–100），或加大 `limits.pageGapMs` |
+| 暂时停用 | `openclaw plugins disable cloud-glide`（再启用不会丢已攒的素材） |
+| 彻底卸载 | `openclaw plugins uninstall cloud-glide --force` |
 
 ---
 
-## 6. 许可与引用
+## 七、常见问题
 
-MIT，见 [LICENSE](LICENSE)。
+**Q：今天没有生成日记？**
+写入时刻在 09:00–13:00 和 16:00–22:00 内随机。如果正好在窗口中间启用，当天没赶上采集，
+就没有素材可写——不是坏了，第二天正常。
 
-```bibtex
-@software{cloudglide,
-  author  = {aaaLittleCloud},
-  title   = {CloudGlide: an OpenClaw plugin that browses the news and videos},
-  year    = {2026},
-  url     = {https://github.com/aaaLittleCloud/CloudGlide}
-}
+**Q：评论是空的？**
+插件只读页面**已经显示出来的**评论；未登录状态下 B 站常常不渲染评论区，所以可能一条都没有。这是设计取舍（不登录、只读可见内容）。
+
+**Q：宿主没有配模型会怎样？**
+选片（从候选中挑一个）会**自动降级**为取第一个候选，采集照常进行；写日记必须靠 agent 自己的模型，模型不可用时会保留素材，下次再试，不会凭空捏造。
+
+**Q：日志里 `write tick skipped — nothing pending` 是什么意思？**
+到写入时间了但缓冲区是空的（比如当天没开采集），安全跳过，正常现象。
+
+**Q：为什么页面访问这么慢？**
+每次访问之间有强制 3 秒间隔，加上页面加载和 2.5 秒的页内等待，正常一轮（6 页左右）要几分钟，都算在 480 秒预算内。
+
+**Q：重启会丢素材吗？**
+不会。素材和"上一次看了什么"都持久化在宿主的状态库里，重启后自动恢复，还会补跑错过的时刻（2 小时内）。
+
+---
+
+## 八、故障排查速查
+
+| 现象 | 处理 |
+| --- | --- |
+| Gateway 起不来，报 `Plugin entry is outside its captured source package` | 你是用 `--link` 装的。改用打包产物安装（见开发者节） |
+| 设置面板空白 | 装的是旧包：`openclaw plugins inspect cloud-glide --runtime --json` 确认 `configSchema` 存在，必要时重装 |
+| 状态里 ⚠️ 说 agent 不存在 | 把 `agentId` 改成状态里列出的可用 id |
+| 改了配置没反应 | 配置改动通常热重载生效；仍未生效就重启 Gateway |
+
+---
+
+## 九、开发者（从源码构建）
+
+```bash
+npm install && npm run build && npm pack
+openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.3.tgz --force --accept-capabilities
+openclaw plugins enable cloud-glide
+npm test   # 100 个单元测试
 ```
+
+> ⚠️ 不要用 `plugins install --link .` 或 `plugins.load.paths`：Gateway sidecar 会报
+> captured source 错误起不来。
+
+---
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。作者 [aaaLittleCloud](https://github.com/aaaLittleCloud/CloudGlide)。

@@ -3,7 +3,7 @@
  * to show; this module decides what the code actually uses at runtime.
  */
 
-import { isValidAgentId } from "./agents.ts";
+import { AGENT_ID_RE, isValidAgentId } from "./agents.ts";
 
 export type Schedule = { enabled: boolean; times: string[] };
 
@@ -11,6 +11,7 @@ export type Config = {
   agentId: string;
   accountId: string;
   runMaxMs: number;
+  limits: { pageGapMs: number; pagesPerDay: number };
   video: Schedule & { chainLength: number; candidates: number };
   news: Schedule & { perSite: number };
   tags: string[];
@@ -20,7 +21,8 @@ export type Config = {
 export const DEFAULTS: Config = {
   agentId: "main",
   accountId: "",
-  runMaxMs: 120_000,
+  runMaxMs: 480_000,
+  limits: { pageGapMs: 3_000, pagesPerDay: 30 },
   video: { enabled: true, times: ["03:00", "15:00"], chainLength: 5, candidates: 40 },
   news: { enabled: true, times: ["08:00"], perSite: 40 },
   tags: [],
@@ -64,11 +66,16 @@ export function resolveConfig(raw: unknown): Config {
   const input = (raw ?? {}) as Record<string, unknown>;
   const video = (input.video ?? {}) as Record<string, unknown>;
   const news = (input.news ?? {}) as Record<string, unknown>;
+  const limits = (input.limits ?? {}) as Record<string, unknown>;
 
   return {
-    agentId: asString(input.agentId, DEFAULTS.agentId),
+    agentId: asString(input.agentId, DEFAULTS.agentId).trim().toLowerCase(),
     accountId: typeof input.accountId === "string" ? input.accountId.trim() : DEFAULTS.accountId,
     runMaxMs: asInteger(input.runMaxMs, DEFAULTS.runMaxMs, 30_000, 600_000),
+    limits: {
+      pageGapMs: asInteger(limits.pageGapMs, DEFAULTS.limits.pageGapMs, 1_000, 30_000),
+      pagesPerDay: asInteger(limits.pagesPerDay, DEFAULTS.limits.pagesPerDay, 5, 100),
+    },
     video: {
       enabled: asBoolean(video.enabled, DEFAULTS.video.enabled),
       times: normalizeTimes(video.times, DEFAULTS.video.times),
@@ -94,13 +101,7 @@ export function sessionKeyFor(config: Pick<Config, "agentId">): string {
   const agentId = (config.agentId ?? "").trim();
   if (!agentId) return `agent:${DEFAULTS.agentId}:subagent:cloud-glide`;
   if (!isValidAgentId(agentId)) {
-    throw new Error(`cloud-glide: invalid agentId ${JSON.stringify(config.agentId)} (expected ${String(/^[a-z0-9][a-z0-9_-]{0,63}$/)})`);
+    throw new Error(`cloud-glide: invalid agentId ${JSON.stringify(config.agentId)} (expected ${String(AGENT_ID_RE)})`);
   }
   return `agent:${agentId}:subagent:cloud-glide`;
-}
-
-/** Parse "HH:MM" into minutes since midnight. */
-export function minutesOfDay(time: string): number {
-  const [h, m] = time.split(":").map(Number);
-  return h * 60 + m;
 }

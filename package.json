@@ -1,6 +1,6 @@
 {
   "name": "openclaw-cloud-glide",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "description": "An OpenClaw plugin that periodically wakes any agent to browse news and videos and have it write what it saw into its own workspace's daily memory.",
   "license": "MIT",
@@ -40,7 +40,7 @@
   "scripts": {
     "build": "node scripts/clean.mjs && tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "test": "node --test --test-isolation=none test/agents.test.mjs test/budget.test.mjs test/config.test.mjs test/filter.test.mjs test/schedule.test.mjs",
+    "test": "node --test --test-isolation=none test/agents.test.mjs test/browser.test.mjs test/budget.test.mjs test/collect.test.mjs test/config.test.mjs test/filter.test.mjs test/schedule.test.mjs test/service.test.mjs test/state.test.mjs test/write.test.mjs",
     "verify": "npm run build && npm test"
   },
   "dependencies": {},

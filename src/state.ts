@@ -4,12 +4,39 @@
  * behaves predictably instead of throwing on startup.
  */
 
+export type VideoBufferItem = {
+  kind: "video";
+  at: number;
+  picked?: boolean;
+  item: Record<string, unknown>;
+};
+
+export type NewsBufferItem = {
+  kind: "news";
+  at: number;
+  site: string;
+  headlines: { title: string; url: string }[];
+};
+
+export type BufferItem = (VideoBufferItem | NewsBufferItem) & {
+  /** Set when a write run was admitted but not yet confirmed finished. */
+  claimed?: { runId: string; at: number };
+};
+
 export type PersistedState = {
   date: string;
-  counters: { browse: number; write: number };
-  pending: number;
+  counters: { browse: number; write: number; pages: number; dropped: number };
+  buffer: BufferItem[];
   lastPicks: string[];
-  next: { kind: "browse" | "write"; atMs: number; label: string } | null;
+  next:
+    | { kind: "browse"; flow: "video" | "news"; atMs: number; label: string }
+    | { kind: "write"; atMs: number; label: string }
+    | null;
+  /** In-flight tick marker: written when a tick starts, cleared when it ends. */
+  lease: { instanceId: string; atMs: number; startedAt: number } | null;
+  /** Writer identity and timestamp, used for cross-instance merge on flush. */
+  instanceId: string;
+  wroteAt: number;
 };
 
 export function localDate(ms: number): string {
@@ -18,14 +45,24 @@ export function localDate(ms: number): string {
 }
 
 export function emptyState(nowMs: number): PersistedState {
-  return { date: localDate(nowMs), counters: { browse: 0, write: 0 }, pending: 0, lastPicks: [], next: null };
+  return {
+    date: localDate(nowMs),
+    counters: { browse: 0, write: 0, pages: 0, dropped: 0 },
+    buffer: [],
+    lastPicks: [],
+    next: null,
+    lease: null,
+    instanceId: "",
+    wroteAt: 0,
+  };
 }
 
-/** Reset the daily counters when the local date changes. */
+/** Reset the daily counters when the local date changes. The buffer survives
+ *  so a missed write can still catch up, same day or the next morning. */
 export function rollOver(state: PersistedState, nowMs: number): PersistedState {
   const today = localDate(nowMs);
   if (state.date === today) return state;
-  return { ...state, date: today, counters: { browse: 0, write: 0 } };
+  return { ...state, date: today, counters: { browse: 0, write: 0, pages: 0, dropped: 0 } };
 }
 
 type KeyedStore = {
@@ -35,22 +72,122 @@ type KeyedStore = {
 
 const KEY = "state";
 
+/** Hard buffer caps: oldest items are dropped first, and the loss is counted. */
+export const MAX_BUFFER_ITEMS = 200;
+export const MAX_BUFFER_BYTES = 512 * 1024;
+
+export function trimBuffer(buffer: BufferItem[]): { buffer: BufferItem[]; dropped: number } {
+  let items = buffer;
+  let dropped = 0;
+  if (items.length > MAX_BUFFER_ITEMS) {
+    dropped += items.length - MAX_BUFFER_ITEMS;
+    items = items.slice(items.length - MAX_BUFFER_ITEMS);
+  }
+  let bytes = 0;
+  const kept: BufferItem[] = [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const size = Buffer.byteLength(JSON.stringify(items[i]));
+    if (bytes + size > MAX_BUFFER_BYTES) {
+      dropped += 1;
+      continue;
+    }
+    bytes += size;
+    kept.unshift(items[i]);
+  }
+  return { buffer: kept, dropped };
+}
+
 export type StateHandle = {
   get(): PersistedState;
   set(next: PersistedState): PersistedState;
   update(fn: (current: PersistedState) => PersistedState): PersistedState;
-  flush(): Promise<void>;
+  /** Restore the durable record from the keyed store (migrating old shapes). */
+  hydrate(): Promise<PersistedState>;
+  /** Persist; returns false (with a warning) when the store failed or hung. */
+  flush(): Promise<boolean>;
   /** True when a durable host keyed store is attached; false means memory-only. */
   persistent: boolean;
+  /** This process instance's writer identity, stamped on every persisted record. */
+  readonly instanceId: string;
 };
 
+function isValidNext(next: unknown): next is PersistedState["next"] {
+  if (next === null) return true;
+  if (typeof next !== "object") return false;
+  const n = next as Record<string, unknown>;
+  if (typeof n.atMs !== "number" || typeof n.label !== "string") return false;
+  if (n.kind === "write") return true;
+  if (n.kind === "browse") return n.flow === "video" || n.flow === "news";
+  return false;
+}
+
+function isValidLease(lease: unknown): lease is PersistedState["lease"] {
+  if (lease === null) return true;
+  if (typeof lease !== "object") return false;
+  const l = lease as Record<string, unknown>;
+  return typeof l.instanceId === "string" && typeof l.atMs === "number" && typeof l.startedAt === "number";
+}
+
+/** Identity key for buffer deduplication across instances. */
+function bufferItemKey(item: BufferItem): string {
+  if (item.kind === "video") {
+    const record = item.item ?? {};
+    return `v:${String((record as Record<string, unknown>).id ?? "")}:${item.at}`;
+  }
+  return `n:${item.site}:${item.at}`;
+}
+
 /**
- * Open the durable record. `open()` receives the plugin API so it can use
- * `api.runtime.state`; any failure degrades to an in-memory record.
+ * Merge our in-memory snapshot with a record another instance wrote after we
+ * last looked. The goal is conservative: never lose collected material, never
+ * resurrect material the other instance already cleared beyond its own view,
+ * and never let counters regress. Union buffers, keep the larger counters,
+ * keep the schedule entry that is further in the future, keep the other
+ * instance's in-flight lease when we have none.
  */
-export function createState(nowMs: number, opener?: () => KeyedStore | undefined): StateHandle {
+export function mergeStates(mine: PersistedState, fresh: PersistedState): PersistedState {
+  const freshIsNewer = fresh.wroteAt > mine.wroteAt;
+
+  const seen = new Set<string>();
+  const buffer: BufferItem[] = [];
+  for (const item of [...fresh.buffer, ...mine.buffer]) {
+    const key = bufferItemKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    buffer.push(item);
+  }
+
+  return {
+    ...mine,
+    date: freshIsNewer ? fresh.date : mine.date,
+    counters: {
+      browse: Math.max(mine.counters.browse, fresh.counters.browse),
+      write: Math.max(mine.counters.write, fresh.counters.write),
+      pages: Math.max(mine.counters.pages, fresh.counters.pages),
+      dropped: Math.max(mine.counters.dropped, fresh.counters.dropped),
+    },
+    buffer,
+    lastPicks: freshIsNewer ? fresh.lastPicks : mine.lastPicks,
+    next: (fresh.next?.atMs ?? 0) > (mine.next?.atMs ?? 0) ? fresh.next : mine.next,
+    lease: mine.lease ?? fresh.lease,
+    wroteAt: Math.max(mine.wroteAt, fresh.wroteAt),
+  };
+}
+
+/**
+ * Open the durable record. `opener` receives the plugin API so it can use
+ * `api.runtime.state`; any failure degrades to an in-memory record.
+ * The optional logger reports flush failures instead of hiding them.
+ */
+export function createState(
+  nowMs: number,
+  opener?: () => KeyedStore | undefined,
+  logger?: { warn: (msg: string) => void },
+): StateHandle {
   let current = emptyState(nowMs);
   let store: KeyedStore | undefined;
+  const instanceId = `cg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  let lastKnownWroteAt = 0;
   try {
     store = opener?.();
   } catch {
@@ -60,6 +197,7 @@ export function createState(nowMs: number, opener?: () => KeyedStore | undefined
   return {
     get: () => current,
     persistent: Boolean(store),
+    instanceId,
     set(next) {
       current = next;
       return current;
@@ -68,32 +206,89 @@ export function createState(nowMs: number, opener?: () => KeyedStore | undefined
       current = fn(current);
       return current;
     },
-    async flush() {
-      if (!store) return;
+
+    async hydrate() {
+      if (!store) return current;
       try {
-        await store.register(KEY, current);
+        const saved = await store.lookup(KEY);
+        if (saved && typeof saved === "object") {
+          const value = saved as Partial<PersistedState> & { pending?: number };
+          if (typeof value.date === "string") {
+            const nowMs = Date.now();
+            // Defensive buffer validation: a malformed persisted entry must
+            // never survive into write prompts (where it would throw forever).
+            const rawBuffer = Array.isArray(value.buffer) ? value.buffer : [];
+            const validBuffer = rawBuffer.filter(
+              (b): b is BufferItem =>
+                Boolean(b) && typeof b === "object" && ((b as BufferItem).kind === "video" || (b as BufferItem).kind === "news"),
+            );
+            const migratedDropped = rawBuffer.length - validBuffer.length;
+            current = rollOver(
+              {
+                ...emptyState(nowMs),
+                ...value,
+                // Migrate pre-buffer records: a numeric pending count becomes an empty buffer.
+                buffer: validBuffer,
+                counters: {
+                  ...emptyState(nowMs).counters,
+                  ...(typeof value.counters === "object" && value.counters !== null ? value.counters : {}),
+                  dropped: (typeof value.counters === "object" && value.counters !== null ? value.counters.dropped ?? 0 : 0) + migratedDropped,
+                },
+                next: isValidNext(value.next) ? value.next : null,
+                lease: isValidLease(value.lease) ? value.lease : null,
+                instanceId, // this instance becomes the writer from here on
+                wroteAt: typeof value.wroteAt === "number" ? value.wroteAt : 0,
+              },
+              nowMs,
+            );
+            lastKnownWroteAt = current.wroteAt;
+            await this.flush(); // persist the normalized record back
+          }
+        }
       } catch {
+        // Ignore and keep the current (empty or memory) state.
+      }
+      return current;
+    },
+
+    async flush() {
+      if (!store) return false;
+      try {
+        // A hung store must never stall the scheduling loop: bound every write.
+        await Promise.race([
+          (async () => {
+            // Read-merge-write: if another instance (a late-flushing
+            // predecessor) wrote after our last known write, merge instead of
+            // clobbering — collected material must never be lost to a stale
+            // whole-record overwrite.
+            try {
+              const fresh = await store!.lookup(KEY);
+              if (
+                fresh &&
+                typeof fresh === "object" &&
+                (fresh as PersistedState).instanceId &&
+                (fresh as PersistedState).instanceId !== instanceId &&
+                (fresh as PersistedState).wroteAt > lastKnownWroteAt
+              ) {
+                current = mergeStates(current, fresh as PersistedState);
+              }
+            } catch {
+              // lookup failure → fall through and write our own snapshot
+            }
+            await store!.register(KEY, { ...current, instanceId, wroteAt: Date.now() });
+            lastKnownWroteAt = Date.now();
+          })(),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("keyed store flush timed out")), 5_000)),
+        ]);
+        return true;
+      } catch (error) {
         // Persistence is best-effort; the schedule still runs from memory.
+        const reason = error instanceof Error ? error.message : String(error);
+        logger?.warn?.(`cloud-glide: state flush failed — ${reason}`);
+        return false;
       }
     },
   };
-}
-
-/** Load a previously saved record, tolerating a missing or corrupt value. */
-export async function hydrate(handle: StateHandle, store: KeyedStore | undefined, nowMs: number): Promise<StateHandle> {
-  if (!store) return handle;
-  try {
-    const saved = await store.lookup(KEY);
-    if (saved && typeof saved === "object") {
-      const value = saved as PersistedState;
-      if (typeof value.date === "string") {
-        handle.set(rollOver({ ...emptyState(nowMs), ...value }, nowMs));
-      }
-    }
-  } catch {
-    // Ignore and keep the empty state.
-  }
-  return handle;
 }
 
 /** Build the keyed store handle if the host exposes one. */

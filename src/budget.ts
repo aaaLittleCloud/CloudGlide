@@ -3,7 +3,9 @@
  * (browser calls, model requests) can stop early instead of dragging on.
  */
 
-export type BudgetOutcome<T> = { status: "ok"; value: T } | { status: "timeout"; elapsedMs: number };
+export type BudgetOutcome<T> =
+  | { status: "ok"; value: T }
+  | { status: "timeout"; elapsedMs: number; pending: Promise<void> };
 
 const TIMEOUT = Symbol("timeout");
 
@@ -24,9 +26,20 @@ export async function withBudget<T>(
     (timer as { unref?: () => void })?.unref?.();
   });
 
-  const raced = await Promise.race([work(controller.signal), expired]);
+  const workPromise = work(controller.signal);
+  const raced = await Promise.race([workPromise, expired]);
   if (timer) clearTimeout(timer);
 
-  if (raced === TIMEOUT) return { status: "timeout", elapsedMs: Date.now() - startedAt };
+  if (raced === TIMEOUT) {
+    // The aborted work settles later; swallow its rejection so it cannot
+    // surface as an unhandledRejection after this tick already reported.
+    // The caller can await `pending` for a short convergence window so the
+    // tick's late merges land before the state is flushed.
+    const pending = workPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return { status: "timeout", elapsedMs: Date.now() - startedAt, pending };
+  }
   return { status: "ok", value: raced as T };
 }

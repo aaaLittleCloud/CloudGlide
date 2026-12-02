@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { DEFAULTS, minutesOfDay, normalizeTimes, resolveConfig, sessionKeyFor } from "../src/config.ts";
+import { DEFAULTS, normalizeTimes, resolveConfig, sessionKeyFor } from "../src/config.ts";
+import { minutesOf } from "../src/schedule.ts";
 
 test("resolveConfig returns defaults for empty input", () => {
   assert.deepEqual(resolveConfig(undefined), DEFAULTS);
@@ -45,6 +46,18 @@ test("resolveConfig clamps numeric fields into range", () => {
   assert.equal(high.runMaxMs, 600_000);
 });
 
+test("resolveConfig normalizes agentId to lowercase and trims", () => {
+  assert.equal(resolveConfig({ agentId: " Main " }).agentId, "main");
+  assert.equal(resolveConfig({ agentId: "Work" }).agentId, "work");
+  assert.equal(resolveConfig({}).agentId, "main");
+});
+
+test("resolveConfig enforces the fetching limits", () => {
+  assert.deepEqual(resolveConfig({}).limits, { pageGapMs: 3_000, pagesPerDay: 30 });
+  assert.deepEqual(resolveConfig({ limits: { pageGapMs: 100, pagesPerDay: 999 } }).limits, { pageGapMs: 1_000, pagesPerDay: 100 });
+  assert.equal(resolveConfig({}).runMaxMs, 480_000, "default budget covers a full 6-page video chain");
+});
+
 test("resolveConfig ignores wrong types instead of throwing", () => {
   const config = resolveConfig({ agentId: 42, tags: "AI", video: null });
   assert.equal(config.agentId, DEFAULTS.agentId);
@@ -64,8 +77,8 @@ test("sessionKeyFor rejects invalid agent ids", () => {
   assert.throws(() => sessionKeyFor({ agentId: "-lead" }), /invalid agentId/);
 });
 
-test("minutesOfDay converts HH:MM to minutes", () => {
-  assert.equal(minutesOfDay("00:00"), 0);
-  assert.equal(minutesOfDay("08:10"), 490);
-  assert.equal(minutesOfDay("23:59"), 1439);
+test("minutesOf converts HH:MM to minutes", () => {
+  assert.equal(minutesOf("00:00"), 0);
+  assert.equal(minutesOf("08:10"), 490);
+  assert.equal(minutesOf("23:59"), 1439);
 });

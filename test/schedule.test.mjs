@@ -28,20 +28,27 @@ test("minutesOf and atLocal round-trip", () => {
 });
 
 test("browseSlots merges enabled flows, sorted and de-duplicated", () => {
-  assert.deepEqual(browseSlots(CONFIG), [180, 480, 900]);
-  assert.deepEqual(browseSlots({ video: { enabled: false, times: ["03:00"] }, news: { enabled: true, times: ["08:00"] } }), [480]);
+  assert.deepEqual(browseSlots(CONFIG), [
+    { flow: "video", minutes: 180 },
+    { flow: "news", minutes: 480 },
+    { flow: "video", minutes: 900 },
+  ]);
+  assert.deepEqual(browseSlots({ video: { enabled: false, times: ["03:00"] }, news: { enabled: true, times: ["08:00"] } }), [
+    { flow: "news", minutes: 480 },
+  ]);
   assert.deepEqual(browseSlots({ video: { enabled: false, times: ["03:00"] }, news: { enabled: false, times: ["08:00"] } }), []);
 });
 
 test("nextBrowseAt picks the next slot today", () => {
-  assert.equal(nextBrowseAt(CONFIG, AT(2)), AT(3));
-  assert.equal(nextBrowseAt(CONFIG, AT(4)), AT(8));
-  assert.equal(nextBrowseAt(CONFIG, AT(9)), AT(15));
+  assert.deepEqual(nextBrowseAt(CONFIG, AT(2)), { atMs: AT(3), flow: "video" });
+  assert.deepEqual(nextBrowseAt(CONFIG, AT(4)), { atMs: AT(8), flow: "news" });
+  assert.deepEqual(nextBrowseAt(CONFIG, AT(9)), { atMs: AT(15), flow: "video" });
 });
 
 test("nextBrowseAt rolls to tomorrow after the last slot", () => {
   const tomorrow3 = new Date(2026, 10, 20, 3, 0, 0, 0).getTime();
-  assert.equal(nextBrowseAt(CONFIG, AT(20)), tomorrow3);
+  assert.equal(nextBrowseAt(CONFIG, AT(20))?.atMs, tomorrow3);
+  assert.equal(nextBrowseAt(CONFIG, AT(20))?.flow, "video");
 });
 
 test("nextBrowseAt returns null when every flow is disabled", () => {
@@ -76,6 +83,8 @@ test("planNext returns the earliest of browse and write", () => {
   const browseEarly = planNext(CONFIG, AT(1), () => 0.5);
   assert.equal(browseEarly.kind, "browse"); // 03:00 beats the next write window
   assert.equal(browseEarly.atMs, AT(3));
+  assert.equal(browseEarly.flow, "video");
+  assert.equal(browseEarly.label, "video");
 
   const writeFirst = planNext(CONFIG, AT(8, 10), () => 0); // 09:00 write beats the 15:00 video
   assert.equal(writeFirst.kind, "write");
@@ -91,6 +100,24 @@ test("a write landing exactly on a browse slot yields to the browse", () => {
   const plan = planNext(tieConfig, AT(8, 30), () => 0);
   assert.equal(plan.atMs, AT(9));
   assert.equal(plan.kind, "browse", "collect before writing on a tie");
+  assert.equal(plan.flow, "news");
+});
+
+test("planNext skips the write candidate when skipWrite is set", () => {
+  const onlyVideo = { video: { enabled: true, times: ["15:00"] }, news: { enabled: false, times: [] } };
+  const withWrite = planNext(onlyVideo, AT(8, 30), () => 0);
+  assert.equal(withWrite.kind, "write");
+  const skipped = planNext(onlyVideo, AT(8, 30), () => 0, { skipWrite: true });
+  assert.equal(skipped.kind, "browse");
+  assert.equal(skipped.atMs, AT(15));
+});
+
+test("nextWriteAt never lands on the window's end minute", () => {
+  const end13 = new Date(2026, 10, 19, 13, 0, 0, 0).getTime();
+  for (const r of [0, 0.5, 0.9999, 0.999999]) {
+    const at = nextWriteAt(AT(1), () => r);
+    assert.ok(at < end13, `random=${r} → ${formatClock(at)} must stay before 13:00`);
+  }
 });
 
 test("formatClock pads to HH:MM", () => {

@@ -1,0 +1,319 @@
+/**
+ * Collection flows: the video chain and the news front pages. The traversal
+ * rules (seed choice, hop selection, ranking) are pure and unit-tested; the
+ * orchestration only wires the browser runner and the model pick together.
+ *
+ * 抓取纪律（写死在代码里）：
+ *   - 每次页面访问之间强制间隔 pageGapMs（默认 3 秒），单域名串行；
+ *   - 每日页面总数硬上限 pagesPerDay（默认 30），用尽即停；
+ *   - 只读文字：抽取函数只取文本节点，绝不读取/播放视频流。
+ */
+
+import type { BrowserRunner } from "./browser.ts";
+import type { Config } from "./config.ts";
+import { NEWS_EXTRACT_FN, VIDEO_EXTRACT_FN, type ExtractedHeadlines, type ExtractedVideo } from "./extract.ts";
+import { pickHeadlines, rankCandidates } from "./filter.ts";
+import type { SelectResult } from "./write.ts";
+import type { BufferItem } from "./state.ts";
+
+export const NEWS_SITES = [
+  { id: "people", url: "http://www.people.com.cn/" },
+  { id: "xinhua", url: "https://www.news.cn/" },
+  { id: "cnr", url: "https://www.cnr.cn/" },
+  { id: "qqnews", url: "https://news.qq.com/" },
+  { id: "toutiao", url: "https://www.toutiao.com/" },
+] as const;
+
+const BV_RE = /^BV[0-9A-Za-z]{10}$/;
+
+/** Abort-aware delay between page visits. */
+export async function pageGap(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  if (signal?.aborted) throw signal.reason ?? new Error("aborted during page gap");
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new Error("aborted during page gap"));
+      },
+      { once: true },
+    );
+  });
+}
+
+export type RelatedRef = { id: string; title: string; url: string };
+
+export function toRelatedRefs(items: { title?: string; url?: string }[] | undefined): RelatedRef[] {
+  const out: RelatedRef[] = [];
+  for (const raw of items ?? []) {
+    if (!raw || typeof raw.url !== "string" || typeof raw.title !== "string") continue;
+    if (!raw.title.trim()) continue;
+    const id = (raw.url.match(/BV[0-9A-Za-z]{10}/) || [])[0];
+    if (!id || !BV_RE.test(id)) continue;
+    out.push({ id, title: raw.title, url: raw.url });
+  }
+  return out;
+}
+
+/** Seed for this round: configured seeds first, then a previous pick. */
+export function chooseSeed(config: Config, lastPicks: readonly string[], random: () => number = Math.random): string | null {
+  const seeds = config.seedBvids.filter((id) => BV_RE.test(id));
+  if (seeds.length) return seeds[Math.floor(random() * seeds.length)] ?? null;
+  const picks = lastPicks.filter((id) => BV_RE.test(id));
+  if (picks.length) return picks[Math.floor(random() * picks.length)] ?? null;
+  return null;
+}
+
+/** Next hop: first unseen related of the current page, then the seed pool. */
+export function nextHop(related: RelatedRef[], visited: ReadonlySet<string>, pool: RelatedRef[]): RelatedRef | null {
+  for (const ref of related) {
+    if (visited.has(ref.id)) continue;
+    return ref;
+  }
+  for (const ref of pool) {
+    if (visited.has(ref.id)) continue;
+    return ref;
+  }
+  return null;
+}
+
+/** A usable video page: extraction succeeded and it is not Bilibili's error page. */
+export function isUsableVideo(data: ExtractedVideo | undefined): data is ExtractedVideo {
+  if (!data || data.ok !== true) return false;
+  if (typeof data.title !== "string" || !data.title) return false;
+  if (/出错啦|视频不存在|页面不存在|啊叻|不见了/.test(data.title)) return false;
+  return true;
+}
+
+export type VideoCollectOutcome =
+  | {
+      status: "ok";
+      items: BufferItem[];
+      seedUsed: string;
+      pickedId: string;
+      pickFallback: boolean;
+      pickReason: string;
+      pagesUsed: number;
+    }
+  | { status: "failed" | "skipped"; reason: string; pagesUsed: number; items?: BufferItem[] };
+
+import type { Logger } from "./types.ts";
+type SelectFn = (candidates: { id: string; title: string; play?: number }[]) => Promise<SelectResult>;
+
+type VideoParams = {
+  config: Config;
+  lastPicks: string[];
+  runner: BrowserRunner;
+  select: SelectFn;
+  logger: Logger;
+  pageGapMs: number;
+  pagesBudget: number;
+  signal?: AbortSignal;
+};
+
+type CollectBox = { budget: number; items: BufferItem[] };
+
+/** One video round: seed page → tag-ranked candidates → model pick → chain. */
+export async function collectVideos(params: VideoParams): Promise<VideoCollectOutcome> {
+  // Abort-aware wrapper: when the run budget aborts mid-chain, whatever was
+  // already collected is returned instead of being thrown away.
+  const box: CollectBox = { budget: params.pagesBudget, items: [] };
+  try {
+    return await collectVideosInner(params, box);
+  } catch (error) {
+    if (params.signal?.aborted) {
+      return {
+        status: "failed",
+        reason: "aborted by run budget",
+        pagesUsed: params.pagesBudget - box.budget,
+        items: box.items.length > 0 ? box.items : undefined,
+      };
+    }
+    throw error;
+  }
+}
+
+async function collectVideosInner(params: VideoParams, box: CollectBox): Promise<VideoCollectOutcome> {
+  const { config, lastPicks, runner, select, logger, pageGapMs, signal } = params;
+
+  const seed = chooseSeed(config, lastPicks);
+  if (!seed) return { status: "skipped", reason: "no seed video configured and no previous picks", pagesUsed: 0 };
+
+  const load = async <T,>(url: string, extractSource: string): Promise<{ status: "ok"; value: T } | { status: "skipped" | "failed"; reason: string }> => {
+    if (box.budget <= 0) return { status: "skipped", reason: "daily page budget exhausted" };
+    await pageGap(pageGapMs, signal);
+    signal?.throwIfAborted();
+    box.budget -= 1;
+    return runner.runPage<T>(url, extractSource, signal);
+  };
+
+  const seedUrl = `https://www.bilibili.com/video/${seed}`;
+  const seedPage = await load<ExtractedVideo>(seedUrl, VIDEO_EXTRACT_FN);
+  if (seedPage.status !== "ok" || !isUsableVideo(seedPage.value)) {
+    return {
+      status: "failed",
+      reason: `seed page failed: ${seedPage.status === "ok" ? "unusable page" : seedPage.reason}`,
+      pagesUsed: params.pagesBudget - box.budget,
+    };
+  }
+  const seedData = seedPage.value;
+
+  const related = toRelatedRefs(seedData.related);
+  if (!related.length) {
+    return { status: "failed", reason: "seed page had no related videos", pagesUsed: params.pagesBudget - box.budget };
+  }
+
+  const candidates = rankCandidates(
+    related.map((r) => ({ id: r.id, title: r.title })),
+    config.tags,
+    config.video.candidates,
+  );
+
+  signal?.throwIfAborted();
+  const pick = await select(candidates);
+  signal?.throwIfAborted();
+  const picked = candidates[pick.index] ?? candidates[0];
+  let pickedId = picked.id;
+
+  const chainLength = Math.max(1, Math.min(10, config.video.chainLength));
+  const visited = new Set<string>([seed, pickedId]);
+  const pool = related.filter((r) => r.id !== pickedId);
+  let current: RelatedRef | null = { id: pickedId, title: picked.title, url: `https://www.bilibili.com/video/${pickedId}` };
+
+  // The first pick must land: an error page or a failed load retries with the
+  // next pool candidate (max 3 attempts) instead of failing the whole round.
+  let pickedOk = false;
+  for (let attempt = 0; attempt < 3 && !pickedOk; attempt += 1) {
+    if (attempt > 0) {
+      const retry = nextHop([], visited, pool);
+      if (!retry) break;
+      visited.add(retry.id);
+      current = retry;
+      logger.warn(`cloud-glide: first pick failed, retrying with ${retry.id}`);
+    }
+    if (!current) break;
+    const target = current;
+    signal?.throwIfAborted();
+    const page = await load<ExtractedVideo>(target.url, VIDEO_EXTRACT_FN);
+    if (page.status !== "ok" || !isUsableVideo(page.value)) {
+      logger.warn(`cloud-glide: first pick ${target.id} unusable (${page.status === "ok" ? "error page" : page.reason})`);
+      continue;
+    }
+    box.items.push({ kind: "video", at: Date.now(), picked: true, item: page.value as unknown as Record<string, unknown> });
+    pickedOk = true;
+    pickedId = target.id;
+    const hop = nextHop(toRelatedRefs(page.value.related), visited, pool);
+    if (hop) {
+      visited.add(hop.id);
+      current = hop;
+    } else {
+      current = null; // chain has nowhere to go; stop without re-reading this page
+    }
+  }
+  if (!pickedOk) {
+    return { status: "failed", reason: "first pick failed after retries", pagesUsed: params.pagesBudget - box.budget };
+  }
+
+  for (let step = 1; step < chainLength && current; step += 1) {
+    signal?.throwIfAborted();
+    const page = await load<ExtractedVideo>(current.url, VIDEO_EXTRACT_FN);
+    if (page.status !== "ok" || !isUsableVideo(page.value)) {
+      logger.warn(`cloud-glide: chain hop ${step + 1} ${page.status === "ok" ? "unusable" : page.status} (${page.status === "ok" ? "error page" : page.reason}); stopping chain`);
+      break;
+    }
+    box.items.push({ kind: "video", at: Date.now(), item: page.value as unknown as Record<string, unknown> });
+    const hop = nextHop(toRelatedRefs(page.value.related), visited, pool);
+    if (!hop) {
+      logger.info(`cloud-glide: chain ended after ${step + 1} video(s)`);
+      break;
+    }
+    visited.add(hop.id);
+    current = hop;
+  }
+
+  const pagesUsed = params.pagesBudget - box.budget;
+  logger.info(`cloud-glide: collected ${box.items.length} video(s) from seed ${seed} (${pagesUsed} page(s) used)`);
+  return {
+    status: "ok",
+    items: box.items,
+    seedUsed: seed,
+    pickedId,
+    pickFallback: pick.fallback,
+    pickReason: pick.reason,
+    pagesUsed,
+  };
+}
+
+export type NewsCollectOutcome =
+  | { status: "ok"; items: BufferItem[]; perSite: Record<string, number>; pagesUsed: number }
+  | { status: "failed"; reason: string; pagesUsed: number; items?: BufferItem[] };
+
+type NewsParams = {
+  config: Config;
+  runner: BrowserRunner;
+  logger: Logger;
+  pageGapMs: number;
+  pagesBudget: number;
+  signal?: AbortSignal;
+};
+
+/** News flow: headline anchors from each configured front page. */
+export async function collectNews(params: NewsParams): Promise<NewsCollectOutcome> {
+  const box: CollectBox = { budget: params.pagesBudget, items: [] };
+  try {
+    return await collectNewsInner(params, box);
+  } catch (error) {
+    if (params.signal?.aborted) {
+      return {
+        status: "failed",
+        reason: "aborted by run budget",
+        pagesUsed: params.pagesBudget - box.budget,
+        items: box.items.length > 0 ? box.items : undefined,
+      };
+    }
+    throw error;
+  }
+}
+
+async function collectNewsInner(params: NewsParams, box: CollectBox): Promise<NewsCollectOutcome> {
+  const { config, runner, logger, pageGapMs, signal } = params;
+  const items = box.items;
+  const perSite: Record<string, number> = {};
+  let consecutiveFailures = 0;
+
+  for (const site of NEWS_SITES) {
+    signal?.throwIfAborted();
+    if (box.budget <= 0) {
+      logger.warn("cloud-glide: news round stopped — daily page budget exhausted");
+      break;
+    }
+    await pageGap(pageGapMs, signal);
+    box.budget -= 1;
+    const page = await runner.runPage<ExtractedHeadlines>(site.url, NEWS_EXTRACT_FN, signal);
+    if (page.status !== "ok") {
+      consecutiveFailures += 1;
+      logger.warn(`cloud-glide: news ${site.id} failed — ${page.reason}`);
+      perSite[site.id] = 0;
+      if (consecutiveFailures >= 2) {
+        logger.warn("cloud-glide: browser looks unavailable; stopping the news round early");
+        break;
+      }
+      continue;
+    }
+    consecutiveFailures = 0;
+    const headlines = pickHeadlines(
+      (page.value.headlines ?? []).map((h) => ({ text: h.title, href: h.url })),
+      { limit: config.news.perSite },
+    );
+    perSite[site.id] = headlines.length;
+    if (headlines.length) items.push({ kind: "news", at: Date.now(), site: site.id, headlines });
+  }
+
+  const pagesUsed = params.pagesBudget - box.budget;
+  const total = items.length;
+  logger.info(`cloud-glide: collected news headlines from ${total} site(s) (${pagesUsed} page(s) used)`);
+  if (!total) return { status: "failed", reason: "all news sites failed", pagesUsed };
+  return { status: "ok", items, perSite, pagesUsed };
+}

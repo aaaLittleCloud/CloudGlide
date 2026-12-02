@@ -1,0 +1,144 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createScheduler } from "../src/service.ts";
+import { createState } from "../src/state.ts";
+import { resolveConfig } from "../src/config.ts";
+
+const logger = { info: () => {}, warn: () => {} };
+
+/** Config with only the write flow enabled so planNext always yields a write tick. */
+const config = resolveConfig({
+  video: { enabled: false, times: [] },
+  news: { enabled: false, times: [] },
+});
+
+function makeVideoItem(id) {
+  return { kind: "video", at: Date.now(), item: { id, title: `视频${id}` } };
+}
+
+async function until(cond, ms = 3_000) {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > ms) throw new Error("condition not met in time");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Start the scheduler with a fake host timer and capture the pending tick. */
+async function startWithBuffer(buffer, api) {
+  const state = createState(Date.now(), () => ({ lookup: async () => undefined, register: async () => {} }));
+  state.update((s) => ({ ...s, buffer }));
+  let scheduled;
+  const scheduler = {
+    schedule: (params) => {
+      scheduled = params;
+      return { cancel: () => {} };
+    },
+  };
+  const service = createScheduler(config, logger, state, api);
+  await service.start({ scheduler });
+  assert.ok(scheduled, "a tick must be scheduled on start");
+  assert.equal(scheduled.atMs > Date.now(), true);
+  return { state, service, fire: () => scheduled.run() };
+}
+
+test("a failed claimed write run is unclaimed and retried on the next tick", async () => {
+  let runCalls = 0;
+  const api = {
+    runtime: {
+      subagent: {
+        waitForRun: async ({ runId }) => (runId === "r1" ? { status: "error", stopReason: "model missing" } : { status: "pending" }),
+        run: async () => {
+          runCalls += 1;
+          return { runId: `r${runCalls + 1}` };
+        },
+      },
+    },
+  };
+
+  const { state, service, fire } = await startWithBuffer(
+    [{ ...makeVideoItem("BV1GJ411x7h7"), claimed: { runId: "r1", at: Date.now() - 3600_000 } }],
+    api,
+  );
+  fire();
+  await until(() => runCalls >= 1);
+  await service.stop();
+
+  // The failed claim was released (otherwise nothing new would be submitted)
+  // and the retry run re-claimed it as its own in-flight work.
+  assert.equal(runCalls, 1, "the released material was re-submitted");
+  assert.equal(state.get().buffer[0].claimed.runId, "r2", "the new run owns the claim");
+  assert.equal(state.get().counters.write, 0, "a failed run is not counted as a write");
+});
+
+test("a confirmed earlier run clears the material and counts one write", async () => {
+  const api = {
+    runtime: {
+      subagent: {
+        waitForRun: async () => ({ status: "ok" }),
+        run: async () => ({ runId: "unused" }),
+      },
+    },
+  };
+
+  const { state, service, fire } = await startWithBuffer(
+    [{ ...makeVideoItem("BV1GJ411x7h7"), claimed: { runId: "r1", at: Date.now() - 3600_000 } }],
+    api,
+  );
+  fire();
+  await until(() => state.get().buffer.length === 0);
+  await service.stop();
+
+  assert.equal(state.get().counters.write, 1, "a confirmed write counts once");
+});
+
+test("a pending run keeps the claim and submits nothing new", async () => {
+  let runCalls = 0;
+  const api = {
+    runtime: {
+      subagent: {
+        waitForRun: async () => ({ status: "pending" }),
+        run: async () => {
+          runCalls += 1;
+          return { runId: "never" };
+        },
+      },
+    },
+  };
+
+  const { state, service, fire } = await startWithBuffer(
+    [{ ...makeVideoItem("BV1GJ411x7h7"), claimed: { runId: "r1", at: Date.now() } }],
+    api,
+  );
+  fire();
+  await until(() => state.get().buffer.length > 0); // stays claimed
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await service.stop();
+
+  assert.equal(runCalls, 0, "still-pending material must not be re-submitted");
+  assert.equal(state.get().buffer[0].claimed.runId, "r1");
+});
+
+test("an active lease from another instance suppresses catch-up", async () => {
+  const api = { runtime: { subagent: {} } };
+  const state = createState(Date.now(), () => ({ lookup: async () => undefined, register: async () => {} }));
+  // Pretend another instance is mid-tick: fresh lease + a missed tick in the past.
+  state.update((s) => ({
+    ...s,
+    lease: { instanceId: "other", atMs: Date.now() - 60_000, startedAt: Date.now() - 30_000 },
+    next: { kind: "browse", flow: "video", atMs: Date.now() - 60_000, label: "video" },
+  }));
+  let scheduled;
+  const scheduler = {
+    schedule: (params) => {
+      scheduled = params;
+      return { cancel: () => {} };
+    },
+  };
+  const service = createScheduler(config, logger, state, api);
+  await service.start({ scheduler });
+  assert.ok(scheduled, "schedules normally instead of catching up twice");
+  assert.ok(scheduled.atMs > Date.now(), "the scheduled tick is in the future");
+  await service.stop();
+});

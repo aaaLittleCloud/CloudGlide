@@ -8,9 +8,9 @@ local memory**.
 
 It depends on no chat channel and sends no messages.
 
-> **Status: early.** Settings, text filters, the scheduler, the run budget and agent binding are
-> implemented and unit-tested (44 tests). Collection and memory writing are not wired up yet: a
-> scheduled tick only records itself and schedules the next one.
+> **Status: stable.** The full pipeline — scheduled video/news collection, model-assisted
+> selection, and agent-written daily memory — is implemented and unit-tested (100 tests).
+> Model calls degrade gracefully when the host has no usable model.
 
 ---
 
@@ -25,8 +25,18 @@ It depends on no chat channel and sends no messages.
 | random in 16:00–22:00 | — | buffered material is written to today's memory |
 
 - The **agent** writes the memory file (`memory/YYYY-MM-DD.md`); the plugin never does.
-- Every run has a hard budget (120 s by default) and never runs twice at once.
+- Every run has a hard budget (480 s by default) and never runs twice at once.
 - A tick missed while the host was down is caught up once, within two hours.
+- **Text only**: titles, descriptions, tags and visible comments — the video stream is never read
+  or played.
+
+### Fetching discipline (built-in hard limits)
+
+| Limit | Default | Meaning |
+| --- | --- | --- |
+| Page gap | 3 s | Forced wait between page visits, one domain at a time |
+| Pages per day | 30 | Video rounds take ≤ 1+chainLength pages, news rounds ≤ 5; stop when exhausted |
+| Run budget | 480 s | The whole run is aborted when exceeded; never re-entrant |
 
 ---
 
@@ -59,9 +69,9 @@ Two things to note:
 ```bash
 npm install
 npm run build                  # TypeScript → dist/
-npm pack                       # → openclaw-cloud-glide-0.1.1.tgz
+npm pack                       # → openclaw-cloud-glide-0.1.3.tgz
 
-openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.1.tgz --force --accept-capabilities
+openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.3.tgz --force --accept-capabilities
 openclaw plugins enable cloud-glide
 openclaw plugins inspect cloud-glide --runtime --json
 ```
@@ -82,7 +92,7 @@ openclaw plugins uninstall cloud-glide --force
 Open **Settings → Plugins → CloudGlide**, or edit `plugins.entries.cloud-glide.config` directly.
 Every field is schema-validated; invalid values are rejected.
 
-### 3.1 Pace (`video` / `news` / `runMaxMs`)
+### 3.1 Pace (`video` / `news` / `runMaxMs` / `limits`)
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -93,7 +103,9 @@ Every field is schema-validated; invalid values are rejected.
 | `news.enabled` | `true` | Turn the news flow on/off |
 | `news.times` | `["08:00"]` | When to read news front pages |
 | `news.perSite` | `40` | Headlines kept per site (5–100) |
-| `runMaxMs` | `120000` | Hard budget per run (30 s – 10 min), aborted when exceeded |
+| `runMaxMs` | `480000` | Hard budget per run (30 s – 10 min), aborted when exceeded |
+| `limits.pageGapMs` | `3000` | Forced gap between page visits (1–30 s) |
+| `limits.pagesPerDay` | `30` | Daily page budget (5–100); collection stops when exhausted |
 
 Write windows are fixed at a random minute inside **09:00–13:00** and **16:00–22:00**.
 
@@ -135,7 +147,7 @@ A missing id does not crash anything; it only adds a ⚠️ line — set `agentI
 ## 4. Verification and troubleshooting
 
 ```bash
-npm test                 # 44 unit tests
+npm test                 # 100 unit tests
 npm run build            # type-check + emit dist/
 openclaw plugins doctor  # discovery, loading, compatibility
 openclaw skills list     # should show cloud-glide (ready) — the agent-facing usage notes
@@ -150,13 +162,16 @@ openclaw skills list     # should show cloud-glide (ready) — the agent-facing 
 | Code changes have no effect | the installed copy is a snapshot | `npm run build && npm pack`, reinstall |
 
 `cloud_glide_status` reports the bound agent, the host's available agents, the persistence mode
-(host keyed store vs memory-only), the next tick, and today's counters.
+(host keyed store vs memory-only), the daily page budget, the next tick, and today's counters.
 
 ---
 
 ## 5. Known limits
 
-- Collection and memory writing are **not implemented**; ticks only record and reschedule.
+- **No video content is ever read**: only text metadata and visible comments; without a logged-in
+  profile the comment area is usually empty.
+- Model selection **falls back to the first candidate** when the host has no usable model; the
+  round still collects.
 - The top-level `accountId` is stored but unused.
 - The plugin sends no messages and depends on no chat channel.
 

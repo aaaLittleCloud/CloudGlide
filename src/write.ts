@@ -1,0 +1,250 @@
+/**
+ * The two model steps: selection (tool-free completion) and memory writing
+ * (a subagent run under the bound agent). Both degrade safely — a missing or
+ * failing model service never crashes a tick, it only falls back or skips.
+ */
+
+import type { Config } from "./config.ts";
+import { sessionKeyFor } from "./config.ts";
+import { buildSelectPrompt, buildWritePrompt, parsePick, SELECT_SYSTEM_PROMPT } from "./prompts.ts";
+import type { BufferItem } from "./state.ts";
+import type { Logger } from "./types.ts";
+
+export type SelectResult = { index: number; fallback: boolean; reason: string };
+
+type LlmComplete = (params: {
+  purpose?: string;
+  systemPrompt?: string;
+  messages: { role: "user"; content: string }[];
+  maxTokens?: number;
+  signal?: AbortSignal;
+}) => Promise<{ text: string }>;
+
+type SubagentRun = (params: {
+  sessionKey: string;
+  message: string;
+  promptMode?: "minimal";
+  deliver?: boolean;
+  idempotencyKey?: string;
+}) => Promise<{ runId: string }>;
+
+type WaitForRun = (params: { runId: string; timeoutMs?: number }) => Promise<{
+  status: "ok" | "timeout" | "error" | "pending";
+  error?: string;
+  stopReason?: string;
+}>;
+
+type SubagentComplete = (params: {
+  agentId: string;
+  message: string;
+  extraSystemPrompt?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}) => Promise<{ text: string }>;
+
+type Api = {
+  runtime?: {
+    llm?: { complete?: LlmComplete };
+    subagent?: { run?: SubagentRun; waitForRun?: WaitForRun; complete?: SubagentComplete };
+  };
+};
+
+/**
+ * Ask the model to pick one candidate. Never throws for model failures:
+ * unavailability, timeout, or an unparsable answer all fall back to the first
+ * candidate so the round still runs with exactly one selection call.
+ *
+ * Prefers `subagent.complete` — the sanctioned background inference API that
+ * is scoped to the bound agent (`llm.complete` rejects plugin background calls
+ * with "Async work scope is closed").
+ */
+export async function selectPick(
+  api: unknown,
+  config: Config,
+  candidates: { id: string; title: string; play?: number }[],
+  signal?: AbortSignal,
+): Promise<SelectResult> {
+  if (!candidates.length) return { index: 0, fallback: true, reason: "no candidates" };
+  const runtime = (api as Api).runtime;
+  const prompt = buildSelectPrompt(candidates);
+
+  const attempts: (() => Promise<{ text: string }>)[] = [];
+  const subagentComplete = runtime?.subagent?.complete;
+  if (typeof subagentComplete === "function") {
+    attempts.push(() =>
+      subagentComplete({
+        agentId: config.agentId,
+        message: prompt,
+        extraSystemPrompt: SELECT_SYSTEM_PROMPT,
+        timeoutMs: 60_000,
+        signal,
+      }),
+    );
+  }
+  const llmComplete = runtime?.llm?.complete;
+  if (typeof llmComplete === "function") {
+    attempts.push(() =>
+      llmComplete({
+        purpose: "cloud-glide.select",
+        systemPrompt: SELECT_SYSTEM_PROMPT,
+        messages: [{ role: "user", content: prompt }],
+        maxTokens: 200,
+        signal,
+      }),
+    );
+  }
+  if (!attempts.length) return { index: 0, fallback: true, reason: "no completion API available" };
+
+  for (const attempt of attempts) {
+    try {
+      const result = await attempt();
+      const parsed = parsePick(result.text, candidates.length);
+      if (parsed === null) return { index: 0, fallback: true, reason: "unparsable pick response" };
+      return { index: parsed - 1, fallback: false, reason: "selected by model" };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // try the next completion path; the last failure becomes the reason
+      if (attempt === attempts[attempts.length - 1]) {
+        return { index: 0, fallback: true, reason: error instanceof Error ? error.message : String(error) };
+      }
+    }
+  }
+  return { index: 0, fallback: true, reason: "no completion API available" };
+}
+
+function videoForPrompt(item: Record<string, unknown>): {
+  title: string;
+  url?: string;
+  up?: string;
+  tags?: string[];
+  desc?: string;
+  comments?: string[];
+} {
+  const str = (v: unknown): string => (typeof v === "string" ? v : "");
+  const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const id = str(item.id);
+  return {
+    title: str(item.title) || id || "（无标题）",
+    url: id ? `https://www.bilibili.com/video/${id}` : undefined,
+    up: str(item.up) || undefined,
+    tags: list(item.tags),
+    desc: str(item.desc) || undefined,
+    comments: list(item.comments),
+  };
+}
+
+export type WriteOutcome =
+  | { status: "ok"; runId: string }
+  | { status: "failed"; reason: string }
+  | { status: "unconfirmed"; runId: string; reason: string };
+
+/** Stable content hash so retried submissions share one idempotency key. */
+export function itemsHash(items: BufferItem[]): string {
+  const summary = items
+    .map((i) => (i.kind === "video" ? `v${String(i.item.id ?? i.item.title ?? "")}` : `n${i.site}`))
+    .sort()
+    .join(",");
+  let h = 5381;
+  for (let k = 0; k < summary.length; k += 1) h = ((h << 5) + h + summary.charCodeAt(k)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+/**
+ * Hand the buffered material to the bound agent's subagent run, which writes
+ * today's memory file with its own tools. The plugin itself never writes.
+ *
+ * "ok" means the run actually finished (confirmed via waitForRun); the caller
+ * may clear the buffer only then. "unconfirmed" means admitted but not yet
+ * finished — the caller keeps the buffer and marks it claimed.
+ *
+ * `signal` aborts both the submission and the confirmation waits so a budget
+ * timeout can never leave the tick hanging on a stalled subagent queue.
+ */
+export async function writeMemory(params: {
+  api: unknown;
+  config: Config;
+  items: BufferItem[];
+  when: string;
+  logger: Logger;
+  signal?: AbortSignal;
+}): Promise<WriteOutcome> {
+  const { api, config, items, when, logger, signal } = params;
+  const subagent = (api as Api).runtime?.subagent;
+  const run = subagent?.run;
+  if (typeof run !== "function") return { status: "failed", reason: "subagent.run unavailable" };
+
+  const videos = items
+    .filter((i): i is Extract<BufferItem, { kind: "video" }> => i.kind === "video")
+    .map((i) => ({ ...videoForPrompt(i.item), picked: i.picked === true, at: i.at }));
+  const news = items
+    .filter((i): i is Extract<BufferItem, { kind: "news" }> => i.kind === "news")
+    .map((i) => ({ site: i.site, headlines: i.headlines, at: i.at }));
+
+  const message = buildWritePrompt({ when, agentId: config.agentId, videos, news });
+  // The date is part of the key: identical material on a different day must
+  // never collide with a previous day's admitted run.
+  const idempotencyKey = `cloud-glide-memory-${when.slice(0, 10)}-${itemsHash(items)}`;
+
+  const race = <T,>(promise: Promise<T>, ms: number, fallback: () => WriteOutcome): Promise<T | WriteOutcome> =>
+    Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        const onAbort = () => reject(signal?.reason ?? new Error("aborted by run budget"));
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+        (timer as { unref?: () => void })?.unref?.();
+      }),
+    ]).catch((error) => {
+      if (error instanceof Error && (signal?.aborted || /aborted/.test(error.message))) {
+        return fallback();
+      }
+      throw error;
+    });
+
+  let runId: string;
+  try {
+    const result = await race(run({ sessionKey: sessionKeyFor(config), message, promptMode: "minimal", deliver: false, idempotencyKey }), 30_000, () => ({
+      status: "failed" as const,
+      reason: "aborted by run budget",
+    }));
+    if (result && typeof result === "object" && "status" in result) return result as WriteOutcome;
+    runId = (result as { runId: string }).runId;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    logger.warn(`cloud-glide: write submission failed — ${reason}`);
+    return { status: "failed", reason };
+  }
+
+  const wait = subagent?.waitForRun;
+  if (typeof wait !== "function") {
+    logger.warn(`cloud-glide: waitForRun unavailable; run ${runId} left unconfirmed`);
+    return { status: "unconfirmed", runId, reason: "waitForRun unavailable" };
+  }
+
+  try {
+    const outcome = await race(wait({ runId, timeoutMs: 60_000 }), 65_000, () => ({
+      status: "unconfirmed" as const,
+      runId,
+      reason: "confirmation aborted by run budget",
+    }));
+    if (outcome && typeof outcome === "object" && "status" in outcome && "runId" in outcome) {
+      return outcome as WriteOutcome;
+    }
+    const result = outcome as { status: string; stopReason?: string; error?: string };
+    if (result.status === "ok") {
+      logger.info(`cloud-glide: write run confirmed (runId=${runId})`);
+      return { status: "ok", runId };
+    }
+    if (result.status === "error") {
+      logger.warn(`cloud-glide: write run failed — ${result.stopReason ?? result.error ?? "unknown"}`);
+      return { status: "failed", reason: result.stopReason ?? result.error ?? "run reported error" };
+    }
+    logger.info(`cloud-glide: write run ${runId} still ${result.status}; keeping material claimed`);
+    return { status: "unconfirmed", runId, reason: `run ${result.status}` };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    logger.warn(`cloud-glide: write confirmation failed — ${reason}`);
+    return { status: "unconfirmed", runId, reason };
+  }
+}

@@ -19,8 +19,8 @@ export default definePluginEntry({
   register(api) {
     try {
       const config = resolveConfig(api.pluginConfig);
-      const state = createState(Date.now(), () => openKeyedStore(api));
-      const scheduler = createScheduler(config, api.logger, state);
+      const state = createState(Date.now(), () => openKeyedStore(api), api.logger);
+      const scheduler = createScheduler(config, api.logger, state, api);
       const hostAgents = readHostAgents(api);
 
       api.registerTool(

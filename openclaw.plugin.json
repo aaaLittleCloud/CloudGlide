@@ -28,8 +28,17 @@
         "type": "integer",
         "minimum": 30000,
         "maximum": 600000,
-        "default": 120000,
+        "default": 480000,
         "description": "Hard time budget for one run, in milliseconds. The run is aborted when it is exceeded."
+      },
+      "limits": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Fetching discipline: gap between page visits and the daily page budget.",
+        "properties": {
+          "pageGapMs": { "type": "integer", "minimum": 1000, "maximum": 30000, "default": 3000 },
+          "pagesPerDay": { "type": "integer", "minimum": 5, "maximum": 100, "default": 30 }
+        }
       },
       "video": {
         "type": "object",
@@ -75,7 +84,9 @@
   "uiHints": {
     "agentId": { "label": "刷手机的 agent", "placeholder": "main" },
     "accountId": { "label": "账号（预留）", "placeholder": "留空" },
-    "runMaxMs": { "label": "单次运行上限（毫秒）", "placeholder": "120000" },
+    "runMaxMs": { "label": "单次运行上限（毫秒）", "placeholder": "480000" },
+    "limits.pageGapMs": { "label": "页面间隔（毫秒）", "placeholder": "3000" },
+    "limits.pagesPerDay": { "label": "每日页面上限", "placeholder": "30" },
     "video.enabled": { "label": "启用视频" },
     "video.times": { "label": "视频时间", "placeholder": "03:00, 15:00" },
     "video.chainLength": { "label": "每次看几个视频" },
@@ -91,7 +102,7 @@
       "id": "pace",
       "title": "节奏",
       "order": 1,
-      "properties": ["video", "news", "runMaxMs"]
+      "properties": ["video", "news", "runMaxMs", "limits"]
     },
     {
       "id": "bind",

@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createState, emptyState, localDate, mergeStates, rollOver, trimBuffer, MAX_BUFFER_ITEMS } from "../src/state.ts";
+
+const NOW = new Date(2026, 11, 1, 9, 0, 0).getTime();
+
+test("emptyState starts with an empty buffer and zero counters", () => {
+  const state = emptyState(NOW);
+  assert.equal(state.date, localDate(NOW));
+  assert.deepEqual(state.buffer, []);
+  assert.deepEqual(state.counters, { browse: 0, write: 0, pages: 0, dropped: 0 });
+});
+
+test("rollOver resets counters but keeps the buffer", () => {
+  const state = {
+    ...emptyState(NOW),
+    counters: { browse: 2, write: 1, pages: 7, dropped: 3 },
+    buffer: [{ kind: "video", at: NOW, item: {} }],
+  };
+  const nextDay = NOW + 24 * 3600_000;
+  const rolled = rollOver(state, nextDay);
+  assert.equal(rolled.date, localDate(nextDay));
+  assert.deepEqual(rolled.counters, { browse: 0, write: 0, pages: 0, dropped: 0 });
+  assert.equal(rolled.buffer.length, 1);
+});
+
+test("handle.hydrate migrates legacy numeric pending into an empty buffer", async () => {
+  const memory = new Map();
+  const store = {
+    lookup: async (key) => memory.get(key),
+    register: async (key, value) => memory.set(key, value),
+  };
+  await store.register("state", {
+    date: localDate(Date.now()),
+    counters: { browse: 1, write: 0 },
+    pending: 3,
+    lastPicks: ["BV1xx411c7mD"],
+    next: null,
+  });
+
+  const handle = createState(NOW, () => store);
+  await handle.hydrate();
+  const state = handle.get();
+  assert.deepEqual(state.buffer, []);
+  assert.deepEqual(state.counters, { browse: 1, write: 0, pages: 0, dropped: 0 });
+  assert.deepEqual(state.lastPicks, ["BV1xx411c7mD"]);
+});
+
+test("handle.hydrate drops a corrupted next record", async () => {
+  const memory = new Map();
+  const store = {
+    lookup: async (key) => memory.get(key),
+    register: async (key, value) => memory.set(key, value),
+  };
+  await store.register("state", { date: localDate(NOW), counters: {}, buffer: [], next: { kind: "evil", atMs: 1, label: "x" } });
+
+  const handle = createState(NOW, () => store);
+  await handle.hydrate();
+  assert.equal(handle.get().next, null);
+});
+
+test("handle.hydrate tolerates a missing store value", async () => {
+  const handle = createState(NOW, () => ({ lookup: async () => undefined, register: async () => {} }));
+  await handle.hydrate();
+  assert.deepEqual(handle.get().buffer, []);
+});
+
+test("createState reports persistence from the opener", () => {
+  assert.equal(createState(NOW, () => ({ lookup: async () => undefined, register: async () => {} })).persistent, true);
+  assert.equal(createState(NOW, () => undefined).persistent, false);
+  assert.equal(createState(NOW).persistent, false);
+});
+
+test("trimBuffer caps the item count, dropping the oldest", () => {
+  const items = Array.from({ length: MAX_BUFFER_ITEMS + 10 }, (_, i) => ({
+    kind: "video",
+    at: NOW + i,
+    item: { id: `BV${String(i).padStart(10, "0")}` },
+  }));
+  const { buffer, dropped } = trimBuffer(items);
+  assert.equal(buffer.length, MAX_BUFFER_ITEMS);
+  assert.equal(dropped, 10);
+  assert.equal(buffer[0].at, NOW + 10, "oldest items are dropped first");
+});
+
+test("trimBuffer caps total bytes", () => {
+  const big = Array.from({ length: 5 }, (_, i) => ({
+    kind: "video",
+    at: NOW + i,
+    item: { id: `BV${i}`, desc: "长".repeat(200_000) },
+  }));
+  const { buffer, dropped } = trimBuffer(big);
+  assert.ok(buffer.length < 5, "oversized items are dropped");
+  assert.ok(dropped > 0);
+});
+
+test("trimBuffer keeps small buffers intact", () => {
+  const items = [{ kind: "video", at: NOW, item: { id: "BV1GJ411x7h7" } }];
+  const { buffer, dropped } = trimBuffer(items);
+  assert.deepEqual(buffer, items);
+  assert.equal(dropped, 0);
+});
+
+test("mergeStates unions buffers by identity and keeps the larger counters", () => {
+  const videoA = { kind: "video", at: NOW, item: { id: "BV1GJ411x7h7" } };
+  const videoB = { kind: "video", at: NOW + 1, item: { id: "BV1GJ411x7h8" } };
+  const mine = {
+    ...emptyState(NOW),
+    instanceId: "a",
+    wroteAt: 100,
+    counters: { browse: 1, write: 0, pages: 4, dropped: 0 },
+    buffer: [videoA],
+  };
+  const fresh = {
+    ...emptyState(NOW),
+    instanceId: "b",
+    wroteAt: 200,
+    counters: { browse: 2, write: 1, pages: 3, dropped: 1 },
+    buffer: [videoB, { ...videoA, picked: true }],
+  };
+  const merged = mergeStates(mine, fresh);
+  assert.equal(merged.buffer.length, 2, "union dedupes by video id");
+  assert.deepEqual(merged.counters, { browse: 2, write: 1, pages: 4, dropped: 1 });
+  assert.equal(merged.instanceId, "a", "the caller keeps its writer identity");
+});
+
+test("mergeStates prefers the further-future schedule and preserves an external lease", () => {
+  const mine = { ...emptyState(NOW), instanceId: "a", wroteAt: 100, next: { kind: "write", atMs: 1000, label: "write" } };
+  const fresh = {
+    ...emptyState(NOW),
+    instanceId: "b",
+    wroteAt: 200,
+    next: { kind: "browse", flow: "video", atMs: 5000, label: "video" },
+    lease: { instanceId: "b", atMs: 5000, startedAt: 200 },
+  };
+  const merged = mergeStates(mine, fresh);
+  assert.equal(merged.next.atMs, 5000, "further-future schedule wins");
+  assert.deepEqual(merged.lease, fresh.lease, "an external in-flight lease is preserved");
+});
+
+test("flush merges instead of clobbering a fresher record from another instance", async () => {
+  const memory = new Map();
+  const store = {
+    lookup: async (key) => memory.get(key),
+    register: async (key, value) => memory.set(key, value),
+  };
+  const a = createState(NOW, () => store);
+  const b = createState(NOW, () => store);
+
+  await b.update((s) => ({
+    ...s,
+    buffer: [{ kind: "video", at: NOW, item: { id: "BV1GJ411x7h7" } }],
+    counters: { browse: 3, write: 0, pages: 9, dropped: 0 },
+  }));
+  await b.flush();
+
+  await a.update((s) => ({ ...s, counters: { browse: 1, write: 0, pages: 2, dropped: 0 } }));
+  await a.flush(); // must merge, not wipe b's buffer
+
+  const stored = memory.get("state");
+  assert.equal(stored.buffer.length, 1, "the other instance's collected material survives");
+  assert.equal(stored.counters.browse, 3, "counters never regress");
+  assert.equal(stored.counters.pages, 9);
+  assert.equal(stored.instanceId, a.instanceId, "the flushing instance stamps its identity");
+});
