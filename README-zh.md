@@ -188,4 +188,4 @@ npm test   # 100 个单元测试
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。作者 [aaaLittleCloud](https://github.com/aaaLittleCloud/CloudGlide)。
+MIT，见 [LICENSE](LICENSE)。作者 [aaaLittleCloud](https://github.com/aaaLittleCloud/openclaw-cloud-glide)。

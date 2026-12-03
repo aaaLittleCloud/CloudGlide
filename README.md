@@ -186,6 +186,6 @@ MIT — see [LICENSE](LICENSE).
   author  = {aaaLittleCloud},
   title   = {CloudGlide: an OpenClaw plugin that browses the news and videos},
   year    = {2026},
-  url     = {https://github.com/aaaLittleCloud/CloudGlide}
+  url     = {https://github.com/aaaLittleCloud/openclaw-cloud-glide}
 }
 ```
