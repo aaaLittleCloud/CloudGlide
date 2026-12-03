@@ -69,9 +69,9 @@ Two things to note:
 ```bash
 npm install
 npm run build                  # TypeScript → dist/
-npm pack                       # → openclaw-cloud-glide-0.1.3.tgz
+npm pack                       # → openclaw-cloud-glide-0.1.4.tgz
 
-openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.3.tgz --force --accept-capabilities
+openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.4.tgz --force --accept-capabilities
 openclaw plugins enable cloud-glide
 openclaw plugins inspect cloud-glide --runtime --json
 ```
