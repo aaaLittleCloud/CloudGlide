@@ -61,9 +61,9 @@ openclaw skills list                                    # should show cloud-glid
 ```bash
 npm install
 npm run build                  # TypeScript → dist/
-npm pack                       # → openclaw-cloud-glide-0.1.5.tgz
+npm pack                       # → openclaw-cloud-glide-0.1.6.tgz
 
-openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.5.tgz --force --accept-capabilities
+openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.6.tgz --force --accept-capabilities
 openclaw plugins enable cloud-glide
 openclaw plugins inspect cloud-glide --runtime --json
 ```
