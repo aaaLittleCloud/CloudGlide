@@ -1,6 +1,6 @@
 # CloudGlide
 
-English · [中文](README-zh.md)
+English · [中文](README.zh-CN.md)
 
 An [OpenClaw](https://docs.openclaw.ai) plugin that wakes **any agent** at set times, lets it flip
 through videos and the news, and have that agent write what it noticed into **its own workspace's
@@ -69,9 +69,9 @@ Two things to note:
 ```bash
 npm install
 npm run build                  # TypeScript → dist/
-npm pack                       # → openclaw-cloud-glide-0.1.4.tgz
+npm pack                       # → openclaw-cloud-glide-0.1.5.tgz
 
-openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.4.tgz --force --accept-capabilities
+openclaw plugins install npm-pack:./openclaw-cloud-glide-0.1.5.tgz --force --accept-capabilities
 openclaw plugins enable cloud-glide
 openclaw plugins inspect cloud-glide --runtime --json
 ```
