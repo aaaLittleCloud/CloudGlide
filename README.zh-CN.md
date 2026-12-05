@@ -53,15 +53,12 @@ CloudGlide 是一个 [OpenClaw](https://docs.openclaw.ai) 插件：**到点自�
 要求：Node.js ≥ 24.22.1，OpenClaw ≥ 2026.11.5。
 
 ```bash
-openclaw plugins install npm:openclaw-cloud-glide --accept-capabilities
+openclaw plugins install openclaw-cloud-glide --accept-capabilities
 openclaw plugins enable cloud-glide
 openclaw plugins inspect cloud-glide --runtime --json
 ```
 
-看到 `status=loaded` 就装好了。两个坑：
-
-1. 命令里的 **`npm:` 前缀不能省**（默认会去 ClawHub 找）。
-2. 不要用 `npm install openclaw-cloud-glide` 直接装——那不会关联到你的 OpenClaw。
+看到 `status=loaded` 就装好了。
 
 ---
 

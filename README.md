@@ -47,19 +47,11 @@ Requires Node.js ≥ 24.22.1 and OpenClaw ≥ 2026.11.5.
 ### 2.1 Users (published package)
 
 ```bash
-openclaw plugins install npm:openclaw-cloud-glide --accept-capabilities
+openclaw plugins install openclaw-cloud-glide --accept-capabilities
 openclaw plugins enable cloud-glide
 openclaw plugins inspect cloud-glide --runtime --json   # loaded means success
 openclaw skills list                                    # should show cloud-glide (ready)
 ```
-
-Two things to note:
-
-- The `npm:` prefix is required — OpenClaw searches ClawHub by default, and only `npm:` selects
-  the npm registry.
-- Do **not** `npm install openclaw-cloud-glide` directly: that drops it into the current directory
-  as a plain dependency, does not link it to your OpenClaw install, and pulls a second copy of
-  OpenClaw itself.
 
 ### 2.2 Developers (from source)
 
